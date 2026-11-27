@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+#
+# sh-tunnel-ensure -- bring up (or reuse) a tunnel to the self-hosted LLM endpoint.
+# Sourced by claude-sh / codex-sh / cursor-sh / pi-sh so the logic lives once.
+#
+#   . sh-tunnel-ensure     # defines sh_ensure_tunnel(); does nothing itself
+#   sh_ensure_tunnel       # non-zero + readable message on failure
+#
+# TRANSPORT: SSM port-forward via the custom document, assuming the DEDICATED
+# vd-llm-user-rolesanywhere role through `[profile llm]`. It uses your existing
+# certificate -- the trust policy accepts OU=vd-dataplatform-ssh-access -- but a
+# role of its own.
+#
+# A dedicated role, rather than a grant on dp/dm/be, is the point. Those are
+# shared roles serving the Singapore fleet; broadening one later would silently
+# hand the team a shell here. This role does exactly one thing, and its policy
+# denies SendCommand, SendSSHPublicKey and every other session document.
+#
+# Audit: Roles Anywhere sets sts:SourceIdentity to the certificate's Subject CN
+# and the session name to its serial, so CloudTrail names the person and the
+# exact credential.
+#
+# THE SSH FALLBACK IS GONE (2026-09-10). It went through the `llmfwd` account via
+# AWS-StartSSHSession. Two independent things killed it: the box is tagged
+# Owner=reserved, so dp/dm/be lost ssm:StartSession here entirely; and the
+# llmfwd account's authorized_keys has been disabled. Keeping a retry path that
+# can only ever fail just turns a clear error into a slow one.
+#
+# The tunnel is left running on purpose so a second wrapper reuses it; it can
+# only reach :8000, so a lingering tunnel is not extra exposure.
+SH_PORT="${LLM_LOCAL_PORT:-19443}"
+SH_KEY_FILE="${SH_KEY_FILE:-$HOME/.config/vd-llm/api-key}"
+# MIGRATION (2026-09-16): the key used to live in ~/.config/glm-llm/. Anyone
+# onboarded before the rename still has it there, and silently telling them
+# "missing key" would be a self-inflicted support ticket. Fall back to the old
+# path when the new one is absent; remove this once everyone has moved.
+if [ ! -r "$SH_KEY_FILE" ] && [ -r "$HOME/.config/glm-llm/api-key" ]; then
+  SH_KEY_FILE="$HOME/.config/glm-llm/api-key"
+fi
+# `llm` -- the dedicated port-forward-only role, NOT your dp/dm/be profile.
+# Deliberately not falling back to $AWS_PROFILE: those roles have no grant on
+# this box, so picking them up would just produce a confusing AccessDenied.
+SH_AWS_PROFILE="${LLM_AWS_PROFILE:-llm}"
+SH_REGION="${LLM_REGION:-ap-northeast-1}"
+SH_INSTANCE="${LLM_INSTANCE:-i-0e3e65d6d93b01d6a}"
+SH_DOCUMENT="${LLM_DOCUMENT:-vd-llm-portforward-8000}"
+
+sh_tunnel_up() { curl -sf -m 3 "http://localhost:${SH_PORT}/nginx-health" >/dev/null 2>&1; }
+
+sh_read_key() {
+  [ -r "$SH_KEY_FILE" ] || {
+    echo "llm: missing $SH_KEY_FILE -- ask for a key" >&2; return 1; }
+  cat "$SH_KEY_FILE"
+}
+
+_sh_wait_up() { for _ in $(seq 1 "${1:-20}"); do sleep 2; sh_tunnel_up && return 0; done; return 1; }
+
+_sh_try_ssm() {
+  command -v aws >/dev/null 2>&1 || return 1
+  command -v session-manager-plugin >/dev/null 2>&1 || return 1
+  aws --profile "$SH_AWS_PROFILE" sts get-caller-identity >/dev/null 2>&1 || return 1
+  echo "llm: opening SSM port-forward (profile=$SH_AWS_PROFILE, doc=$SH_DOCUMENT) ..." >&2
+  setsid nohup aws --profile "$SH_AWS_PROFILE" --region "$SH_REGION" ssm start-session \
+      --target "$SH_INSTANCE" --document-name "$SH_DOCUMENT" \
+      --parameters "{\"localPortNumber\":[\"${SH_PORT}\"]}" \
+      >/tmp/llm-tunnel-ssm.log 2>&1 < /dev/null &
+  _sh_wait_up 20
+}
+
+sh_ensure_tunnel() {
+  sh_tunnel_up && return 0
+  if [ -n "${LLM_NO_AUTOTUNNEL:-}" ]; then
+    echo "llm: no tunnel on localhost:${SH_PORT} and autotunnel disabled" >&2; return 1; fi
+  if ss -ltn 2>/dev/null | grep -q ":${SH_PORT} "; then
+    echo "llm: localhost:${SH_PORT} is in use but not answering /nginx-health." >&2
+    echo "     Something else holds it; stop it or set LLM_LOCAL_PORT." >&2
+    return 1
+  fi
+
+  if _sh_try_ssm; then
+    echo "llm: tunnel up on localhost:${SH_PORT} (ssm)" >&2; return 0
+  fi
+  echo "llm: could not open the tunnel. Log:" >&2
+  tail -4 /tmp/llm-tunnel-ssm.log >&2
+  echo "  Check, in order:" >&2
+  echo "    aws --profile ${SH_AWS_PROFILE} sts get-caller-identity   # cert valid + [profile llm] present" >&2
+  echo "    command -v session-manager-plugin                          # plugin installed" >&2
+  return 1
+}

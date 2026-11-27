@@ -1,0 +1,17 @@
+# Copy to terraform.tfvars (ids only, nothing secret; committing it is fine).
+# Everything else has a default in variables.tf.
+
+# Route table of the Tokyo subnet (subnet-025d9d49653f64e26); see variables.tf
+# for the lookup command.
+hub_route_table_ids = ["rtb-CHANGEME"]
+
+# Rollout step 1 is ap-northeast-1 only. Uncomment to override the shortlist.
+# regions = {
+#   "ap-northeast-1" = { cidr_index = 1 }
+# }
+
+# Optional spot caps (USD/h). Null = no cap; the hunter's budget is the real limit.
+# profiles = {
+#   "sm120-nvfp4-tp4" = { instance_type = "g7e.24xlarge", max_spot_price = "16" }
+#   "hopper-fp8-tp8"  = { instance_type = "p5.48xlarge",  max_spot_price = "40" }
+# }

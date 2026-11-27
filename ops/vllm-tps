@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+#
+# vllm-tps -- live tokens/s of a vLLM engine, read from its own Prometheus
+# counters. Works against anything reachable on a local port: the DeepSeek
+# canary tunnel (19445, opened by ops/claude-deepseek), the team GLM tunnel
+# (19443), or the raw admin forward (19435).
+#
+#   vllm-tps                 # auto-detect a live port, 10 s windows
+#   vllm-tps 5               # 5 s windows
+#   vllm-tps 5 19443         # explicit port
+#
+# prompt tok/s INCLUDES prefix-cache hits, so it overstates work done; gen tok/s
+# is real decode. Ctrl-C to stop.
+set -uo pipefail
+INTERVAL="${1:-10}"
+PORT="${2:-}"
+
+if [ -z "$PORT" ]; then
+  for p in 19445 19443 19435 8000; do
+    curl -sf -m 2 "http://localhost:$p/metrics" >/dev/null 2>&1 && { PORT=$p; break; }
+  done
+fi
+[ -n "$PORT" ] || { echo "vllm-tps: no vLLM /metrics on 19445, 19443, 19435 or 8000." >&2
+  echo "  Start a tunnel first (ops/claude-deepseek opens 19445; claude-sh opens 19443)." >&2; exit 1; }
+
+U="http://localhost:$PORT/metrics"
+# One scrape, many series: sum every label set of a counter (engine=, model_name=).
+snap() { curl -s -m 5 "$U" | awk '
+  /^vllm:prompt_tokens_total[{ ]/      {p+=$NF}
+  /^vllm:generation_tokens_total[{ ]/  {g+=$NF}
+  /^vllm:num_requests_running[{ ]/     {r+=$NF}
+  /^vllm:num_requests_waiting[{ ]/     {w+=$NF}
+  /^vllm:kv_cache_usage_perc[{ ]/      {k=$NF}
+  END {printf "%d %d %d %d %.4f\n", p, g, r, w, k}'; }
+
+read -r p0 g0 _ _ _ <<<"$(snap)"
+[ -n "${p0:-}" ] || { echo "vllm-tps: /metrics on :$PORT returned nothing usable" >&2; exit 1; }
+echo "vllm-tps: sampling localhost:$PORT every ${INTERVAL}s (prompt tok/s includes cache hits)" >&2
+while sleep "$INTERVAL"; do
+  read -r p1 g1 r w k <<<"$(snap)"
+  [ -n "${p1:-}" ] || { echo "$(date -u +%H:%M:%S)  (no answer -- engine down or tunnel dropped)"; continue; }
+  awk -v t="$(date -u +%H:%M:%S)" -v dp="$((p1-p0))" -v dg="$((g1-g0))" -v i="$INTERVAL" \
+      -v r="$r" -v w="$w" -v k="$k" 'BEGIN{
+    printf "%s  prompt %8.0f tok/s   gen %7.1f tok/s   running %d waiting %d   kv %.1f%%\n",
+           t, dp/i, dg/i, r, w, k*100 }'
+  p0=$p1; g0=$g1
+done

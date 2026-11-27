@@ -1,0 +1,89 @@
+[Unit]
+Description=vLLM GLM-5.3-Flash (SM120 patched image)
+Documentation=file:///home/ubuntu/glm53-sm120-findings.md
+# /opt/dlami/nvme is INSTANCE STORE and is reformatted on every stop/start, then
+# re-mirrored from EBS by model-nvme-sync.service (~18 min for 306 GiB). Ordering
+# here is what makes a docker --restart policy unnecessary AND unsafe: a restart
+# policy fires at boot before the mount exists, and docker would then create the
+# bind-mount source as an empty directory on the root filesystem.
+Requires=docker.service model-nvme-sync.service
+After=docker.service model-nvme-sync.service network-online.target
+# dlami-nvme.service can never report failure (its error_exit() calls exit 0), so
+# Requires= alone is not a real guard. This condition is the actual check that the
+# weights are present before we try to serve them.
+ConditionPathExists=/opt/dlami/nvme/glm-5-3-flash/config.json
+# Burst raised from 5. A genuine start takes ~5 min, so 5 attempts let a
+# crash-loop chew 25 minutes and then STOP PERMANENTLY -- on 2026-09-10 that
+# turned a missing dependency into an outage that needed a manual reset-failed.
+# With the wait-for-mooncake-master ExecStartPre, dependency failures now abort
+# in seconds, so a larger burst buys real retries instead of repeated reloads.
+StartLimitIntervalSec=3600
+StartLimitBurst=10
+
+[Service]
+Type=exec
+# Foreground (no -d): systemd must observe the container exiting, otherwise
+# Restart= never fires.
+ExecStartPre=-/usr/bin/docker rm -f vllm_engine_sm120
+# `docker stop` returns before the driver has finished reclaiming CUDA memory,
+# so a restart can launch the new engine while the old one still holds ~90 GiB
+# per GPU. Observed 2026-09-09 05:03: 'memory mapping failed with OOM ...
+# free: 5701632' -- 5.7 MB free on a 97 GiB card. That start survived only
+# because the allocator retried. This blocks until the GPUs are actually idle
+# (or 180s elapse, after which it proceeds rather than refusing to start).
+ExecStartPre=/usr/local/bin/wait-for-vram.sh
+# mooncake_master is a SEPARATE container, not part of this one. If it is not
+# answering on 172.17.0.1:50051 the connector retries 20x and the engine dies --
+# after a 5 minute weight load. This fails fast instead, so a retry costs one
+# RestartSec rather than a full load, and it starts the master if it is merely
+# stopped (the 2026-09-10 stop/start failure).
+ExecStartPre=/usr/local/bin/wait-for-mooncake-master.sh
+ExecStart=/usr/bin/docker run --rm --name vllm_engine_sm120 \
+    --gpus all --init \
+    --ipc host --shm-size 64g --ulimit memlock=-1:-1 --cap-add IPC_LOCK \
+    -p 127.0.0.1:8001:8000 -p 172.17.0.1:8001:8000 \
+    -v /opt/dlami/nvme/glm-5-3-flash:/models/glm-5-3-flash:ro \
+    -v /opt/dlami/nvme/engine-cache:/cache \
+    -v /opt/llmstack/mooncake.json:/mooncake.json:ro \
+    -v /opt/llmstack/patches/scheduler.py:/usr/local/lib/python3.12/dist-packages/vllm/v1/core/sched/scheduler.py:ro \
+    -e MOONCAKE_CONFIG_PATH=/mooncake.json \
+    -e VLLM_SERVER_DEV_MODE=1 \
+    --log-opt max-size=50m --log-opt max-file=3 \
+    -e HF_HOME=/cache/huggingface -e VLLM_ENGINE_READY_TIMEOUT_S=3600 \
+    -e TORCH_CUDA_ARCH_LIST=12.0 -e FLASHINFER_CUDA_ARCH_LIST=12.0a \
+    -e FLASHINFER_DISABLE_VERSION_CHECK=1 \
+    -e NCCL_P2P_DISABLE=0 -e NCCL_NVLS_ENABLE=0 -e NCCL_CUMEM_ENABLE=0 \
+    -e VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=120 \
+    glm53:sm120-v5 \
+      /models/glm-5-3-flash --served-model-name glm-5-3-flash \
+      --host 0.0.0.0 --port 8000 --trust-remote-code \
+      --tensor-parallel-size 4 --gpu-memory-utilization 0.90 \
+      --kv-cache-memory=7000000000 --block-size 2304 \
+      --max-model-len 524288 --max-num-seqs 12 --kv-cache-dtype fp8_e4m3 \
+      --tool-call-parser glm47 --enable-auto-tool-choice --reasoning-parser glm45 \
+      --distributed-executor-backend mp --load-format fastsafetensors \
+      # 4096 fits only ONE 2304-token prefill chunk per step (chunks are
+      # floored at block_size=2304 by mamba_cache_mode=align), so one long
+      # request owns prefill until it finishes -- measured as 65% of p99
+      # TTFT being QUEUE time, with engine steps carrying only 2-31 tokens.
+      # 4864 fits TWO chunks (4608) plus decode slots (12 seqs x 5 spec
+      # tokens = 60). Still well under the 6912 tokens/step that OOM'd at
+      # gpu-util 0.95; we now run 0.90.
+      --max-num-batched-tokens 4864 \
+      --async-scheduling --enable-chunked-prefill --enable-prefix-caching \
+      --speculative-config '{"method":"mtp","num_speculative_tokens":4}' \
+      --default-chat-template-kwargs '{"reasoning_effort":"high"}' \
+      --prefix-match-unit 4 \
+      --kv-transfer-config '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both","kv_load_failure_policy":"recompute"}'
+ExecStop=/usr/bin/docker stop -t 60 vllm_engine_sm120
+# Restart=always, NOT on-failure: vLLM's watchdog sets uvicorn should_exit on
+# engine death and PID 1 exits **0**, so on-failure would never fire on the one
+# case that matters (verified in the 06:24 crash log).
+Restart=always
+RestartSec=30
+# weights + CUDA graph capture measured at ~9 min; allow headroom.
+TimeoutStartSec=1800
+TimeoutStopSec=120
+
+[Install]
+WantedBy=multi-user.target

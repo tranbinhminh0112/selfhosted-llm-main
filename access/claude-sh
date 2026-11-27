@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC1090  # sh-tunnel-ensure is resolved from PATH at runtime
+#
+# claude-sh -- Claude Code against the self-hosted LLM endpoint.
+#
+# A WRAPPER, deliberately, not an edit to ~/.claude/settings.json: that file
+# applies to EVERY Claude Code session, so putting ANTHROPIC_BASE_URL there
+# redirects your normal Anthropic work at this box and 401s everything until you
+# find and remove it. This scopes the override to one process.
+#
+# Claude Code uses /v1/messages (Anthropic wire format), which our LiteLLM
+# deployment forwards to vLLM natively via the model_info.supported_endpoints
+# opt-in -- so thinking blocks, cache_control and tool_use pass through unchanged.
+set -uo pipefail
+
+# Locate the shared tunnel helper: next to this script, then on PATH.
+_sh_here="$(dirname "$(readlink -f "$0")")"
+if   [ -r "$_sh_here/sh-tunnel-ensure" ]; then . "$_sh_here/sh-tunnel-ensure"
+elif command -v sh-tunnel-ensure >/dev/null 2>&1; then . "$(command -v sh-tunnel-ensure)"
+else
+  echo "claude-sh: missing sh-tunnel-ensure (expected beside this script or on PATH)" >&2
+  echo "  copy access/sh-tunnel-ensure into the same directory" >&2
+  exit 1
+fi
+
+command -v claude >/dev/null || { echo "claude-sh: claude not found on PATH" >&2; exit 1; }
+sh_ensure_tunnel || exit 1
+KEY="$(sh_read_key)" || exit 1
+
+export ANTHROPIC_BASE_URL="http://localhost:${SH_PORT}"
+export ANTHROPIC_AUTH_TOKEN="$KEY"
+# MODEL CHANGED 2026-09-16: GLM-5.3-Flash is retired. The Tokyo box was resized
+# g7e.24xlarge -> r7i.xlarge (no GPU) and the endpoint now serves
+# DeepSeek-V4.1-Flash from the us-west-1 p5 spot worker over VPC peering.
+# The glm-5-3-flash group was REMOVED from LiteLLM, not left dead: the old name
+# now returns a clear 400 "Invalid model name" instead of 500s.
+# This script keeps its name so nothing in anyone's PATH or the Confluence page
+# breaks; only the model id changed.
+export ANTHROPIC_MODEL="deepseek-v41-flash"
+# Only one model is served, so every model slot Claude Code has must point at it.
+# ANTHROPIC_SMALL_FAST_MODEL alone is NOT enough: newer Claude Code reads
+# ANTHROPIC_DEFAULT_HAIKU_MODEL instead, and when it is unset it falls back to
+# the built-in `claude-haiku-4-5` for its background work (titles, summaries,
+# the quick auxiliary calls). Our proxy serves no such model, so the team key
+# 403s -- 39 of them from one person between 2026-09-16 10:43 and 2026-09-17
+# 04:24, invisible to them because Claude Code swallows background failures.
+# Both names are set: old builds read the first, new builds the second.
+export ANTHROPIC_SMALL_FAST_MODEL="deepseek-v41-flash"
+export ANTHROPIC_DEFAULT_HAIKU_MODEL="deepseek-v41-flash"
+export ANTHROPIC_DEFAULT_SONNET_MODEL="deepseek-v41-flash"
+export ANTHROPIC_DEFAULT_OPUS_MODEL="deepseek-v41-flash"
+
+# Claude Code assumes 200K for model IDs it does not recognise. Without this you
+# silently lose 62% of the context the server actually serves.
+export CLAUDE_CODE_MAX_CONTEXT_TOKENS=524288
+
+# vLLM rejects prompt + max_tokens > 524288 and LiteLLM surfaces that as a 500,
+# which Claude Code RETRIES up to 10 times. These values make it unreachable:
+#     409,600 (compact) + 65,536 (output) = 475,136 < 524,288
+export CLAUDE_CODE_MAX_OUTPUT_TOKENS=65536
+export CLAUDE_CODE_AUTO_COMPACT_WINDOW=409600
+
+# MAX_THINKING_TOKENS deliberately unset: the server runs at reasoning_effort=high
+# (not the model default 'max' -- at max it does not finish reasoning inside a
+# small budget, which breaks short auxiliary calls like the auto-mode classifier).
+export CLAUDE_STREAM_IDLE_TIMEOUT_MS=180000   # TTFT p99 ~39s, higher under load
+export API_TIMEOUT_MS=1800000
+export API_FORCE_IDLE_TIMEOUT=0
+
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+
+# WebSearch/WebFetch are Anthropic-hosted tools. When they are permitted, Claude
+# Code adds {"type":"web_search_20250305",...} to every request's tools array and
+# vLLM rejects the whole request (400, "input_schema Field required") -- seen
+# 2026-09-11. The proxy also strips them, but not offering them is cleaner: the
+# model tells you it has no web tool instead of failing the turn.
+exec claude --disallowedTools "WebSearch,WebFetch" "$@"

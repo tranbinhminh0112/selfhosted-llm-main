@@ -1,0 +1,32 @@
+# /etc/systemd/system/spot-hunter.service
+# Long-lived loop (not a timer): it also serves the last tick's metrics on
+# 127.0.0.1:9105 for Prometheus. One tick every 300 s; a failed tick is logged
+# and the next one retries -- the process only exits on a config error.
+[Unit]
+Description=spot-hunter: multi-region spot GPU workers behind LiteLLM
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# root: writes /opt/llmstack/prometheus-targets and reads the .env below.
+User=root
+# NOTE: /opt/llmstack/.env holds every stack secret (DB password, Langfuse keys...),
+# not only LITELLM_MASTER_KEY. The hunter reads exactly that one variable and never
+# logs LiteLLM responses unredacted; if the .env is ever split, point this at the
+# part that carries LITELLM_MASTER_KEY.
+EnvironmentFile=/opt/llmstack/.env
+# AWS credentials: the instance profile (role glm-fleet-hunter, see ops/fleet/terraform).
+# No region default on purpose -- every client is created with an explicit region.
+# Metrics bind on docker0 (172.17.0.1): reachable by the Prometheus container
+# (job glm-fleet in prometheus.yml), not from the VPC. 127.0.0.1 would not be
+# visible from inside the container.
+ExecStart=/usr/local/bin/spot-hunter --config /opt/llmstack/fleet.yaml --interval 300 --serve-metrics 172.17.0.1:9105
+Restart=always
+RestartSec=30
+# stderr -> journal, one line per action; there is never request content to leak.
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

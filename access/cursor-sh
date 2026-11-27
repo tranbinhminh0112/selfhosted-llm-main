@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC1090  # sh-tunnel-ensure is resolved from PATH at runtime
+#
+# cursor-sh -- launch Cursor with the tunnel to the self-hosted LLM endpoint up.
+#
+# IMPORTANT, and different from the CLI wrappers: Cursor is a GUI whose model
+# configuration lives in its own state database, not in settings.json or the
+# environment. This wrapper CANNOT point Cursor at the box for you -- it
+# guarantees the tunnel is running and then launches Cursor. Pointing Cursor at
+# the endpoint is a ONE-TIME manual step, printed below on first run.
+#
+#   cursor-sh [args passed to cursor]
+set -uo pipefail
+# Locate the shared tunnel helper: next to this script, then on PATH.
+# Copying a wrapper without it should fail with a usable message, not a
+# "command not found" for an internal function.
+_sh_here="$(dirname "$(readlink -f "$0")")"
+if   [ -r "$_sh_here/sh-tunnel-ensure" ]; then . "$_sh_here/sh-tunnel-ensure"
+elif command -v sh-tunnel-ensure >/dev/null 2>&1; then . "$(command -v sh-tunnel-ensure)"
+else
+  echo "$(basename "$0"): missing sh-tunnel-ensure (expected beside this script or on PATH)" >&2
+  echo "  copy access/sh-tunnel-ensure into the same directory" >&2
+  exit 1
+fi
+
+command -v cursor >/dev/null || { echo "cursor-sh: cursor not found on PATH" >&2; exit 1; }
+
+sh_ensure_tunnel || exit 1
+KEY="$(sh_read_key)" || exit 1
+
+MARKER="$HOME/.config/vd-llm/.cursor-configured"
+if [ ! -f "$MARKER" ]; then
+  cat >&2 <<EOF
+
+  ── one-time Cursor setup ────────────────────────────────────────────────
+  Cursor stores model config internally, so set this once in the UI:
+
+    Settings -> Models -> OpenAI API Key
+      Override OpenAI Base URL:  http://localhost:${SH_PORT}/v1
+      API Key:                   (in ~/.config/vd-llm/api-key)
+      Add a custom model named:  deepseek-v41-flash
+
+  Then pick deepseek-v41-flash in the chat model dropdown.
+
+  Note: only chat/composer use the custom endpoint. Tab completion and some
+  agent features run on Cursor's own hosted models and will NOT come from our
+  box -- so those requests still leave your machine.
+
+  Run:  touch $MARKER    to stop showing this.
+  ─────────────────────────────────────────────────────────────────────────
+
+EOF
+fi
+
+# Exported in case a future Cursor build reads them; harmless if it does not.
+export OPENAI_BASE_URL="http://localhost:${SH_PORT}/v1"
+export OPENAI_API_KEY="$KEY"
+
+exec cursor "$@"

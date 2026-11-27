@@ -1,0 +1,4 @@
+# python3 -m venv /opt/llmstack/hunter-venv && /opt/llmstack/hunter-venv/bin/pip install -r requirements.txt
+# The DLAMI ships python3 and usually boto3; a venv pins them independently of AMI updates.
+boto3>=1.34
+PyYAML>=6.0

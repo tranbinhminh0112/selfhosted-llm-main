@@ -1,0 +1,19 @@
+[Unit]
+Description=Notice that the GPU worker did not come back
+Documentation=https://gitlab.com/vd-software/dataplatform/data-processing/vd-selfhosted-llm
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# LAUNCH=0 until the hub actually has EC2 rights. The script refuses anyway,
+# but the default belongs here too so enabling it is a deliberate edit to a
+# tracked file and not an environment variable someone exported once.
+Environment=LAUNCH=0
+Environment=WORKER=172.31.0.246:8001
+Environment=WORKER_REGION=us-east-2
+Environment=GRACE_SECONDS=900
+ExecStart=/usr/local/bin/worker-watchdog.sh
+# A failed check is information, not a unit failure: exiting non-zero would make
+# `systemctl is-failed` the alarm, and nobody is watching that.
+SuccessExitStatus=0

@@ -1,0 +1,298 @@
+# /opt/llmstack/docker-compose.yml
+#
+# EVERY published port is written 127.0.0.1:PORT:PORT on purpose. This box has a
+# PUBLIC IP (18.183.54.201), ufw is inactive, the security-group rules are not
+# readable from the instance, and docker's default host_binding_ipv4 is 0.0.0.0 --
+# so a bare "3000:3000" would publish Langfuse/Grafana to the internet.
+# The single exception is nginx, which also binds the docker0 gateway so that
+# benchmark containers on other docker networks can reach the service.
+#
+# ALL volumes are host paths under /opt/llmstack/data, i.e. on the EBS root.
+# /opt/dlami/nvme is instance store and is reformatted on every stop/start.
+#
+# Per-service logging caps: the docker daemon has no log rotation and fixing that
+# via daemon.json would require a dockerd restart, which kills the vLLM server
+# (LiveRestore=false).
+
+x-logging: &default-logging
+  driver: json-file
+  options: { max-size: "20m", max-file: "3" }
+
+services:
+  # ---------------------------------------------------------------- ingress
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: llmstack_nginx
+    restart: unless-stopped
+    depends_on: [litellm]
+    ports:
+      - "127.0.0.1:8000:8000"
+      - "172.17.0.1:8000:8000"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    logging: *default-logging
+
+  # ---------------------------------------------------------------- gateway
+  litellm:
+    image: ghcr.io/berriai/litellm:main-stable
+    container_name: llmstack_litellm
+    restart: unless-stopped
+    init: true
+    depends_on:
+      litellm-db: { condition: service_healthy }
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    volumes:
+      - ./litellm-config.yaml:/app/config.yaml:ro
+      # pre-call hook: drops Anthropic hosted tools (web_search_*) that vLLM rejects
+      - ./strip_server_tools.py:/app/strip_server_tools.py:ro
+      # pre-call hook: translates reasoning_effort values DeepSeek-V4.1 rejects
+      # (minimal/medium) into the nearest level it accepts, instead of 400ing
+      - ./clamp_reasoning_effort.py:/app/clamp_reasoning_effort.py:ro
+      # pre-call hook: keeps the newest IMAGE_CAP images and markers older ones.
+      # The engine's --limit-mm-per-prompt applies to the WHOLE prompt and Claude
+      # Code resends the conversation each turn, so images accumulate until any
+      # fixed cap 400s the turn. Trimming at the proxy means that never happens.
+      - ./cap_images.py:/app/cap_images.py:ro
+      # post-call hook: a reclaimed spot worker produces "Cannot connect to host
+      # <private-ip>:8001 ssl:<ssl.SSLContext object at 0x...>", which tells the
+      # caller nothing and ships internal topology to every client. This returns
+      # a 503 saying the worker is restarting and comes back by itself. It must
+      # RETURN a fastapi HTTPException -- litellm/proxy/utils.py:2581 catches any
+      # other exception from the hook and logs it as non-blocking, so raising
+      # litellm's own ServiceUnavailableError would change nothing at all.
+      - ./worker_unavailable.py:/app/worker_unavailable.py:ro
+      # LiteLLM prices a request by looking the model up in litellm.model_cost.
+      # A self-hosted model is not in that catalogue, so cost silently records
+      # $0 no matter what input_cost_per_token is set in the config -- verified:
+      # the calculator itself is correct, it is simply never given a price.
+      # Fix: mount a copy of the bundled catalogue EXTENDED with our model, and
+      # force LiteLLM to use the local file (LITELLM_LOCAL_MODEL_COST_MAP=True).
+      - ./model_prices.json:/app/.venv/lib/python3.13/site-packages/litellm/model_prices_and_context_window_backup.json:ro
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+      LITELLM_SALT_KEY: ${LITELLM_SALT_KEY}
+      DATABASE_URL: postgresql://litellm:${LITELLM_PG_PASSWORD}@litellm-db:5432/litellm
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_INIT_PROJECT_PUBLIC_KEY}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_INIT_PROJECT_SECRET_KEY}
+      # LANGFUSE_OTEL_HOST takes precedence over LANGFUSE_HOST.
+      LANGFUSE_OTEL_HOST: http://langfuse-web:3000
+      # Use the mounted (extended) catalogue instead of fetching upstream.
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
+      # FLEET: TCP keepalive on the aiohttp pool bounds a silently dead peer
+      # (worker vanished mid-stream) to a few minutes instead of a 3600 s hang.
+      AIOHTTP_SO_KEEPALIVE: "True"
+      # MUST NOT EXCEED the engine's --limit-mm-per-prompt, or the engine rejects
+      # what the proxy let through. Raised 4 -> 16 on 2026-09-22, after the
+      # engine restart that finally applied the profile's {"image":16}. The
+      # engine limit was bracketed rather than assumed from the startup arg:
+      #   16 images -> 200, 17 -> 400 "At most 16 image(s) may be provided".
+      # Equal is correct, not merely safe: the proxy trims to exactly what the
+      # engine accepts, so nobody loses an image the box could have read.
+      IMAGE_CAP: "16"
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    ports: ["127.0.0.1:4000:4000"]
+    # FLEET: a stopped spot worker is a SYN blackhole and LiteLLM's connect
+    # timeout is the 3600 s request timeout (measured ~270 s per attempt, twice
+    # per request). The kernel gives up after tcp_syn_retries: 2 => ~7 s, so a
+    # dead worker costs one request ~14 s before it is cooled down.
+    sysctls:
+      net.ipv4.tcp_syn_retries: "2"
+    logging: *default-logging
+
+  litellm-db:
+    image: postgres:17
+    container_name: llmstack_litellm_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: ${LITELLM_PG_PASSWORD}
+      POSTGRES_DB: litellm
+    volumes: ["./data/litellm-db:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U litellm"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    logging: *default-logging
+
+  # ---------------------------------------------------------------- langfuse
+  langfuse-web:
+    image: docker.langfuse.com/langfuse/langfuse:4
+    container_name: llmstack_langfuse_web
+    restart: unless-stopped
+    depends_on:
+      langfuse-db: { condition: service_healthy }
+      clickhouse:  { condition: service_healthy }
+      minio:       { condition: service_healthy }
+      redis:       { condition: service_healthy }
+    ports: ["127.0.0.1:3000:3000"]      # admin-only, reached via SSM port-forward
+    environment: &langfuse-env
+      DATABASE_URL: postgresql://langfuse:${LANGFUSE_PG_PASSWORD}@langfuse-db:5432/langfuse
+      SALT: ${LANGFUSE_SALT}
+      ENCRYPTION_KEY: ${LANGFUSE_ENCRYPTION_KEY}
+      NEXTAUTH_SECRET: ${NEXTAUTH_SECRET}
+      NEXTAUTH_URL: http://localhost:3000
+      CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse:9000
+      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_USER: default
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}
+      CLICKHOUSE_CLUSTER_ENABLED: "false"
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_AUTH: ${REDIS_AUTH}
+      LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+      LANGFUSE_S3_EVENT_UPLOAD_REGION: auto
+      LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: ${MINIO_ROOT_USER}
+      LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD}
+      LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://minio:9000
+      LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+      LANGFUSE_S3_EVENT_UPLOAD_PREFIX: events/
+      # --- hardening: both of these default to the INSECURE value ---
+      AUTH_DISABLE_SIGNUP: "true"     # signup is OPEN by default
+      TELEMETRY_ENABLED: "false"      # phones home by default
+      # --- headless provisioning so LiteLLM's keys are pinned, no UI step ---
+      LANGFUSE_INIT_ORG_ID: ${LANGFUSE_INIT_ORG_ID}
+      LANGFUSE_INIT_ORG_NAME: ${LANGFUSE_INIT_ORG_NAME}
+      LANGFUSE_INIT_PROJECT_ID: ${LANGFUSE_INIT_PROJECT_ID}
+      LANGFUSE_INIT_PROJECT_NAME: ${LANGFUSE_INIT_PROJECT_NAME}
+      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: ${LANGFUSE_INIT_PROJECT_PUBLIC_KEY}
+      LANGFUSE_INIT_PROJECT_SECRET_KEY: ${LANGFUSE_INIT_PROJECT_SECRET_KEY}
+      LANGFUSE_INIT_USER_EMAIL: ${LANGFUSE_INIT_USER_EMAIL}
+      LANGFUSE_INIT_USER_NAME: ${LANGFUSE_INIT_USER_NAME}
+      LANGFUSE_INIT_USER_PASSWORD: ${LANGFUSE_INIT_USER_PASSWORD}
+    logging: *default-logging
+
+  langfuse-worker:
+    image: docker.langfuse.com/langfuse/langfuse-worker:4
+    container_name: llmstack_langfuse_worker
+    restart: unless-stopped
+    depends_on:
+      langfuse-db: { condition: service_healthy }
+      clickhouse:  { condition: service_healthy }
+      minio:       { condition: service_healthy }
+      redis:       { condition: service_healthy }
+    environment: *langfuse-env
+    logging: *default-logging
+
+  langfuse-db:
+    image: postgres:17
+    container_name: llmstack_langfuse_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: langfuse
+      POSTGRES_PASSWORD: ${LANGFUSE_PG_PASSWORD}
+      POSTGRES_DB: langfuse
+    volumes: ["./data/langfuse-db:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U langfuse"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    logging: *default-logging
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.12
+    container_name: llmstack_clickhouse
+    restart: unless-stopped
+    # MUST-FIX: the stock Langfuse compose sets no mem_limit, and ClickHouse
+    # claims ~90% of host RAM by default. This box co-locates a vLLM server
+    # holding a 1M-token KV pool; an unbounded ClickHouse is the single biggest
+    # operational hazard in this stack.
+    mem_limit: 12g
+    environment:
+      CLICKHOUSE_DB: default
+      CLICKHOUSE_USER: default
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}
+    volumes:
+      - ./data/clickhouse/data:/var/lib/clickhouse
+      - ./data/clickhouse/logs:/var/log/clickhouse-server
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- 'http://localhost:8123/ping' | grep -q Ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 60s
+    logging: *default-logging
+
+  redis:
+    image: redis:7
+    container_name: llmstack_redis
+    restart: unless-stopped
+    command: ["redis-server", "--requirepass", "${REDIS_AUTH}", "--appendonly", "yes", "--maxmemory", "1gb", "--maxmemory-policy", "noeviction"]
+    volumes: ["./data/redis:/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_AUTH\" ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    environment:
+      REDIS_AUTH: ${REDIS_AUTH}
+    logging: *default-logging
+
+  minio:
+    image: cgr.dev/chainguard/minio
+    container_name: llmstack_minio
+    restart: unless-stopped
+    entrypoint: sh
+    # Bucket must exist before Langfuse starts.
+    command: -c 'mkdir -p /data/langfuse && minio server --address ":9000" --console-address ":9001" /data'
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    volumes: ["./data/minio:/data"]
+    ports: ["127.0.0.1:9091:9001"]     # console, localhost only
+    healthcheck:
+      # The Chainguard MinIO image is minimal: NO wget, NO curl, NO nc.
+      # It does ship `mc`, whose `ready` subcommand is the supported probe.
+      # (A wget-based check reports unhealthy forever while MinIO serves fine,
+      # which silently blocks every service that depends_on it.)
+      test: ["CMD-SHELL", "mc ready local"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+    logging: *default-logging
+
+  # ---------------------------------------------------------------- metrics
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    container_name: llmstack_prometheus
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      # Explicit caps: only 390 GiB free on the durable volume.
+      - --storage.tsdb.retention.time=90d
+      - --storage.tsdb.retention.size=40GB
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      # FLEET: spot-hunter writes worker scrape targets here (file_sd).
+      - ./prometheus-targets:/etc/prometheus/targets:ro
+      # LiteLLM's /metrics is authenticated; without this bearer token the
+      # target scrapes 401 and all per-key/per-user series go missing.
+      - ./litellm_token:/etc/prometheus/litellm_token:ro
+      - ./data/prometheus:/prometheus
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    ports: ["127.0.0.1:9090:9090"]
+    logging: *default-logging
+
+  grafana:
+    image: grafana/grafana:11.6.0
+    container_name: llmstack_grafana
+    restart: unless-stopped
+    depends_on: [prometheus]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    volumes:
+      - ./data/grafana:/var/lib/grafana
+      # Provisioned datasource + dashboard so the UI is useful on first
+      # login rather than an empty Grafana asking to be configured.
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["127.0.0.1:3001:3000"]
+    logging: *default-logging

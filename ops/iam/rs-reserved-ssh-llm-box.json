@@ -1,0 +1,56 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReservedShellOnLlmBoxTokyo",
+      "Effect": "Allow",
+      "Action": "ssm:StartSession",
+      "Resource": [
+        "arn:aws:ec2:ap-northeast-1:732453274469:instance/i-0e3e65d6d93b01d6a",
+        "arn:aws:ssm:ap-northeast-1::document/AWS-StartSSHSession"
+      ]
+    },
+    {
+      "Sid": "ReservedInstanceConnectAsUbuntu",
+      "Effect": "Allow",
+      "Action": "ec2-instance-connect:SendSSHPublicKey",
+      "Resource": "arn:aws:ec2:ap-northeast-1:732453274469:instance/i-0e3e65d6d93b01d6a",
+      "Condition": {
+        "StringEquals": { "ec2:osuser": "ubuntu" }
+      }
+    },
+    {
+      "Sid": "ReservedShellOnGlmWorkersAnyRegion",
+      "Effect": "Allow",
+      "Action": "ssm:StartSession",
+      "Resource": "arn:aws:ec2:*:732453274469:instance/*",
+      "Condition": {
+        "StringEquals": { "ssm:resourceTag/glm-role": "worker" }
+      }
+    },
+    {
+      "Sid": "ReservedSshDocumentAnyRegion",
+      "Effect": "Allow",
+      "Action": "ssm:StartSession",
+      "Resource": "arn:aws:ssm:*::document/AWS-StartSSHSession"
+    },
+    {
+      "Sid": "ReservedInstanceConnectOnGlmWorkers",
+      "Effect": "Allow",
+      "Action": "ec2-instance-connect:SendSSHPublicKey",
+      "Resource": "arn:aws:ec2:*:732453274469:instance/*",
+      "Condition": {
+        "StringEquals": {
+          "ec2:osuser": "ubuntu",
+          "ec2:ResourceTag/glm-role": "worker"
+        }
+      }
+    },
+    {
+      "Sid": "ReservedSessionPlumbingTokyo",
+      "Effect": "Allow",
+      "Action": ["ssmmessages:OpenDataChannel", "ssm:TerminateSession", "ssm:ResumeSession"],
+      "Resource": "*"
+    }
+  ]
+}

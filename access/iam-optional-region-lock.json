@@ -1,0 +1,13 @@
+{
+  "Sid": "OptionalDenyOutsideTheOneRegionThisRoleNeeds",
+  "Effect": "Deny",
+  "NotAction": [
+    "sts:GetCallerIdentity"
+  ],
+  "Resource": "*",
+  "Condition": {
+    "StringNotEquals": {
+      "aws:RequestedRegion": "ap-northeast-1"
+    }
+  }
+}

@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC1090  # sh-tunnel-ensure is resolved from PATH at runtime
+#
+# pi-sh -- the pi coding agent (@mariozechner/pi-coding-agent) against the
+# self-hosted LLM endpoint box.
+#
+# pi speaks the OpenAI chat-completions protocol, which our LiteLLM proxy serves
+# at /v1/chat/completions. Unlike Claude Code (/v1/messages) and Codex
+# (/v1/responses), this is the plain OpenAI path.
+set -uo pipefail
+# Locate the shared tunnel helper: next to this script, then on PATH.
+# Copying a wrapper without it should fail with a usable message, not a
+# "command not found" for an internal function.
+_sh_here="$(dirname "$(readlink -f "$0")")"
+if   [ -r "$_sh_here/sh-tunnel-ensure" ]; then . "$_sh_here/sh-tunnel-ensure"
+elif command -v sh-tunnel-ensure >/dev/null 2>&1; then . "$(command -v sh-tunnel-ensure)"
+else
+  echo "$(basename "$0"): missing sh-tunnel-ensure (expected beside this script or on PATH)" >&2
+  echo "  copy access/sh-tunnel-ensure into the same directory" >&2
+  exit 1
+fi
+
+command -v pi >/dev/null || {
+  echo "pi-sh: pi is not installed." >&2
+  echo "  npm i -g @mariozechner/pi-coding-agent   (then re-run)" >&2
+  exit 1; }
+
+sh_ensure_tunnel || exit 1
+KEY="$(sh_read_key)" || exit 1
+
+# Standard OpenAI env vars -- pi honours these for an OpenAI-compatible endpoint.
+export OPENAI_BASE_URL="http://localhost:${SH_PORT}/v1"
+export OPENAI_API_BASE="http://localhost:${SH_PORT}/v1"   # older clients
+export OPENAI_API_KEY="$KEY"
+
+# If your pi version wants a declared provider instead of env vars, add to
+# ~/.pi/config.json:
+#   {"providers":{"selfhosted":{"baseUrl":"http://localhost:19443/v1",
+#     "api":"openai-completions","apiKey":"<key>","models":["deepseek-v41-flash"]}}}
+# (unverified here -- pi was not installed when this wrapper was written)
+exec pi --model deepseek-v41-flash "$@"

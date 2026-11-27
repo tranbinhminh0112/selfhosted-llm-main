@@ -1,0 +1,65 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowPortForwardOnlyViaOurDocumentOnLlmDev",
+      "Effect": "Allow",
+      "Action": "ssm:StartSession",
+      "Resource": [
+        "arn:aws:ec2:ap-northeast-1:732453274469:instance/i-0e3e65d6d93b01d6a",
+        "arn:aws:ssm:ap-northeast-1:732453274469:document/vd-llm-portforward-8000"
+      ],
+      "Condition": {
+        "BoolIfExists": { "ssm:SessionDocumentAccessCheck": "true" }
+      }
+    },
+    {
+      "Sid": "ClientDataChannel",
+      "Effect": "Allow",
+      "Action": "ssmmessages:OpenDataChannel",
+      "Resource": "*"
+    },
+    {
+      "Sid": "ReconnectAndCloseSessions",
+      "Effect": "Allow",
+      "Action": ["ssm:TerminateSession", "ssm:ResumeSession"],
+      "Resource": "*"
+    },
+    {
+      "Sid": "DenyEveryShellAndCommandExecutionPath",
+      "Effect": "Deny",
+      "Action": [
+        "ssm:SendCommand",
+        "ssm:StartAutomationExecution",
+        "ssm:CreateDocument",
+        "ssm:UpdateDocument",
+        "ssm:UpdateDocumentDefaultVersion",
+        "ssm:ModifyDocumentPermission",
+        "ec2-instance-connect:SendSSHPublicKey",
+        "ec2-instance-connect:SendSerialConsoleSSHPublicKey",
+        "ec2-instance-connect:OpenTunnel",
+        "ec2:GetConsoleOutput",
+        "ec2:GetConsoleScreenshot",
+        "ec2:GetPasswordData",
+        "ec2:ModifyInstanceAttribute",
+        "ec2:CreateImage",
+        "ec2:RunInstances",
+        "ssm:PutParameter",
+        "ssm:StartChangeRequestExecution",
+        "ssm:CreateAssociation",
+        "ssm:UpdateAssociation",
+        "ssm:CreateOpsItem"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "DenyStartSessionWithAnyOtherDocument",
+      "Effect": "Deny",
+      "Action": "ssm:StartSession",
+      "NotResource": [
+        "arn:aws:ec2:ap-northeast-1:732453274469:instance/i-0e3e65d6d93b01d6a",
+        "arn:aws:ssm:ap-northeast-1:732453274469:document/vd-llm-portforward-8000"
+      ]
+    }
+  ]
+}

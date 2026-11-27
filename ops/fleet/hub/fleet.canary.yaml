@@ -1,0 +1,50 @@
+# /opt/llmstack/fleet.yaml -- CANARY policy (2026-09-16).
+# budget 0 => the hunter never launches; it only registers workers that exist
+# (tag glm-role=worker, glm-state=ready, /health 200) in LiteLLM, blocks them
+# while draining, deletes them when gone, and writes Prometheus targets.
+# The canary workers are launched by hand (see ops/fleet/CANARY.md).
+budget_usd_per_hour: 0
+max_workers: 2
+regions: [ap-northeast-1, us-west-1]
+region_priority: [ap-northeast-1, us-west-1]
+
+# Keyed by PROFILE, not by instance type: p5.48xlarge runs GLM on one worker and
+# DeepSeek-V4.1-Flash on another, and each must register into its own LiteLLM
+# model group. (The legacy `types:` map, keyed by instance type, could express
+# only one model per type; load_config still migrates it with a warning.)
+#
+#   instance_type          which pool the hunter ranks and launches from
+#   capacity_units         relative throughput, used in the units/price ranking
+#   max_price              per-hour ceiling for the pool's spot price (not a bid)
+#   max_parallel_requests  the profile's --max-num-seqs; the deployment slot count
+#   model_group            LiteLLM model group this profile's workers join
+#   fast_group             optional second lane sharing the same worker slots
+#   template_group         which litellm-config.yaml deployment supplies the shape
+#                          (provider prefix, pricing, rpm). Defaults to model_group.
+#                          DeepSeek has no entry of its own, so it borrows GLM's and
+#                          litellm_params.model is rewritten to its own group.
+profiles:
+  # GLM-5.3-Flash retired 2026-09-16 -- the sm120-nvfp4-tp4 and hopper-fp8-tp8
+  # profiles still exist under ops/fleet/worker/profiles/ (they encode measured,
+  # working configurations) but are NOT listed here, so the hunter will neither
+  # launch them nor register a worker that carries their tag.
+  hopper-deepseek-v41-tp8:
+    instance_type: p5.48xlarge
+    capacity_units: 4
+    max_price: 28.0
+    # the profile's --max-num-seqs
+    max_parallel_requests: 32
+    model_group: deepseek-v41-flash
+    # No fast lane: GLM's was a low-reasoning-effort variant of the same engine.
+    # DeepSeek has no tested equivalent, so it serves one group until one exists.
+    fast_group: null
+    # DeepSeek is the only group in litellm-config.yaml now, so it is also its
+    # own template -- nothing to borrow a shape from.
+    template_group: deepseek-v41-flash
+
+litellm_url: http://127.0.0.1:4000
+litellm_config: /opt/llmstack/litellm-config.yaml
+boot_timeout_min: 40          # p5 pulls a 476 GB checkpoint on first boot
+stale_request_hours: 6
+interval_seconds: 120         # canary: react faster; 300 in steady state
+targets_dir: /opt/llmstack/prometheus-targets

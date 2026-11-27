@@ -1,0 +1,24 @@
+# Upstream Codex CLI sources, kept locally as reference while working out the
+# model_providers / wire_api config. Third-party code -- not ours to vendor.
+mp_auth.rs
+mp_bearer.rs
+proto_config_types.rs
+
+# Credential material must never land here. The access/ tooling is written so
+# private keys stay on the engineer's machine and only CSRs move.
+*.pem
+*.key
+*.csr
+*.p12
+**/api-key
+
+# Scratch
+*.bak
+*.bak-*
+*.log
+*.tmp
+
+# fleet build output and test caches
+ops/fleet/dist/
+__pycache__/
+.pytest_cache/

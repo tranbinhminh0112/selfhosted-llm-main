@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+#
+# ssm-ssh-proxy-nokey - SSH ProxyCommand over SSM, WITHOUT EC2 Instance Connect.
+#
+# Why this exists: ssm-ssh-proxy pushes a 60-second key via
+# ec2-instance-connect:SendSSHPublicKey, and the dp Roles Anywhere role is
+# authorised for that ONLY for os-user "ubuntu" (an ec2:osuser IAM condition).
+# Connecting as any other account fails at that step -- even though the SSM
+# document it actually needs, AWS-StartSSHSession, IS permitted.
+#
+# EIC is only a way to inject an EPHEMERAL key. For the forward-only "llmfwd"
+# account each engineer's PERSISTENT key is already in authorized_keys, so the
+# push is unnecessary. Skipping it needs no IAM change at all.
+#
+#   ProxyCommand env AWS_PROFILE=${AWS_PROFILE:-dp} AWS_REGION=ap-northeast-1 \
+#       ~/bin/ssm-ssh-proxy-nokey %h %r %p
+set -euo pipefail
+
+TARGET="${1:?usage: ssm-ssh-proxy-nokey <instance-id> <ssh-user> [port]}"
+PORT="${3:-22}"
+
+if [[ -n "${AWS_PROFILE:-}" ]]; then
+  unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN \
+        AWS_SECURITY_TOKEN AWS_CREDENTIAL_EXPIRATION
+fi
+
+command -v aws >/dev/null || { echo "ssm-ssh-proxy-nokey: aws CLI not found" >&2; exit 1; }
+command -v session-manager-plugin >/dev/null \
+  || { echo "ssm-ssh-proxy-nokey: session-manager-plugin not installed" >&2; exit 1; }
+
+aws sts get-caller-identity >/dev/null 2>&1 || {
+  echo "ssm-ssh-proxy-nokey: no valid credentials for profile '${AWS_PROFILE:-default}'" >&2
+  echo "  (expired Roles Anywhere certificate is the usual cause)" >&2
+  exit 1; }
+
+exec aws ssm start-session \
+  --target "$TARGET" \
+  --document-name AWS-StartSSHSession \
+  --parameters "portNumber=${PORT}"

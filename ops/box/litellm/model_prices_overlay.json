@@ -1,0 +1,46 @@
+{
+  "_comment": [
+    "Our additions to LiteLLM's bundled price catalogue. Only the keys listed",
+    "here are overridden; every other field on an existing entry is preserved,",
+    "so this file never has to mirror upstream's schema.",
+    "",
+    "WHY AN OVERLAY AND NOT THE MERGED FILE. The live /opt/llmstack/model_prices.json",
+    "is 1.5 MB and 3,412 entries, almost all of it upstream data that moves with",
+    "each LiteLLM release. Vendoring it makes every upgrade a 1.5 MB diff nobody",
+    "reads. This is the part we actually decided.",
+    "",
+    "BOTH KEYS ARE REQUIRED. LiteLLM looks the model up by the name the router",
+    "resolved, which is 'hosted_vllm/deepseek-v41-flash' on some paths and the",
+    "bare 'deepseek-v41-flash' on others. A missing entry does not warn -- it",
+    "silently records $0 spend, which is how this went unnoticed once already.",
+    "",
+    "RATES, re-derived 2026-09-22 from measured usage rather than peak throughput.",
+    "The previous rates came from '$/h / (12,023 prefill tok/s * 3600)', i.e. a",
+    "fully utilised hour. Measured over 09-21/22: 15.27 h up at $20.23/h =",
+    "$308.93 of machine time against $586.06 attributed -- 1.90x the bill.",
+    "Two causes: the box runs ~25% utilised, and the prefix cache serves 50-91%",
+    "of input tokens at near-zero marginal cost while the engine reports",
+    "cached_tokens=0 on every response (27,702 requests checked, all zero), so",
+    "cache_read_input_token_cost has never once fired.",
+    "",
+    "The out:in ratio is kept at 12,023/2,567 = 4.684 -- that is the real relative",
+    "scarcity of a decoded token versus a prefilled one. Only the level was wrong,",
+    "so both rates scale by 0.53x and a real day now reproduces the bill.",
+    "",
+    "ASSUMES $20.23/h. That is a linear scale factor on both numbers. If the spot",
+    "rate moves, re-run ops/box/litellm/derive-pricing.py rather than editing by",
+    "hand -- and re-run it monthly regardless, because this attributes a FIXED",
+    "cost: double the traffic in the same 8 hours and attribution doubles while",
+    "the bill does not move."
+  ],
+  "deepseek-v41-flash": {
+    "input_cost_per_token": 2.836512e-07,
+    "output_cost_per_token": 1.328531e-06,
+    "cache_read_input_token_cost": 2.836512e-08
+  },
+  "hosted_vllm/deepseek-v41-flash": {
+    "input_cost_per_token": 2.836512e-07,
+    "output_cost_per_token": 1.328531e-06,
+    "cache_read_input_token_cost": 2.836512e-08
+  }
+}

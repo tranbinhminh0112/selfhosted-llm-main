@@ -1,0 +1,202 @@
+# /opt/llmstack/litellm-config.yaml  (tracked: ops/box/litellm/litellm-config.yaml)
+#
+# FLEET MODE (2026-09-12): the two entries below are the Tokyo hub's own engine.
+# Spot workers are NOT in this file -- spot-hunter registers them at runtime
+# through /model/new (store_model_in_db: true) with the same model_name, so they
+# join the same model group and the router spreads traffic across all of them.
+# Anything a worker deployment must copy from here (pricing, model_info,
+# supported_endpoints, extra_body of the fast lane) the hunter reads from this
+# file, so keep the hub entries canonical.
+model_list:
+  # GLM-5.3-Flash retired 2026-09-16. Tokyo was resized g7e.24xlarge -> r7i.xlarge
+  # (no GPU); the endpoint serves DeepSeek-V4.1-Flash from the us-west-1 p5 spot
+  # worker over VPC peering (10.0.0.0/16 <-> 172.31.0.0/16), reached through that
+  # worker's drain-aware nginx on <private-ip>:8001.
+  # The glm groups were REMOVED rather than left pointing at a dead engine: an
+  # absent group returns 400 "Invalid model name", a dead one returned 500s that
+  # read as an outage.
+  # model_info.id is deliberately NOT an instance id -- spot-hunter's OWNED_ID
+  # regex is ^(i-[0-9a-f]{8,17})(-fast)?$, so this hand-wired deployment is never
+  # deleted or blocked by the hunter.
+  # PRICING, RE-DERIVED 2026-09-22 from what the box actually did. This is a
+  # COST-ATTRIBUTION PROXY: it maps a person's tokens onto the share of the box
+  # they consumed.
+  #
+  # The previous rates came from PEAK THROUGHPUT -- "$/h / (12,023 prefill tok/s
+  # * 3600)", i.e. a fully utilised hour reproduces the bill. That is only true
+  # at saturation, and this box is not saturated. Measured over 09-21/22 with the
+  # spend window and the uptime window matched:
+  #     engine up 15.27 h x $20.23/h = $308.93 machine cost
+  #     attributed                     $586.06   =  1.90x the bill
+  #
+  # Two compounding causes:
+  #   1. THE PREFIX CACHE IS INVISIBLE TO PRICING. The engine serves 50-91% of
+  #      input tokens from it at near-zero marginal cost, then reports
+  #      prompt_tokens_details.cached_tokens = 0 on every response -- checked
+  #      across 27,702 requests and 2.5e9 input tokens, all zero. So
+  #      cache_read_input_token_cost below is configured and HAS NEVER FIRED.
+  #   2. The box runs ~8 h/day at roughly 25% utilisation.
+  #
+  # New rates keep the out:in ratio at 12,023/2,567 = 4.684 -- the real relative
+  # scarcity of a decoded token versus a prefilled one -- and rescale by 0.53x so
+  # a real day reproduces the bill. Assumes $20.23/h; that is a linear factor on
+  # both numbers.
+  #
+  # RE-RUN ops/box/litellm/derive-pricing.py MONTHLY. This attributes a FIXED
+  # cost, so the rates are only right for the usage mix they came from: double
+  # the traffic in the same 8 hours and attribution doubles while the bill does
+  # not move. Getting vLLM to report cached_tokens would beat rescaling outright,
+  # since the 10% cache rate would then fire on its own and heavy-cache users
+  # would stop being subsidised by light-cache ones.
+  # $23.29/h  p5.48xlarge spot, us-west-1c (2026-09-12)
+  # 12,023 tok/s  prefill, measured on a 485K-token prompt
+  #  2,567 tok/s  decode, AGGREGATE at 32 concurrent streams. Using the
+  #               single-stream 251 tok/s would have overpriced output ~10x --
+  #               vLLM batches, and the batch is what the box actually delivers.
+  # cache_read = 10% of input: a prefix hit skips prefill but still costs KV.
+  # => $0.5381 / 1M in, $2.5202 / 1M out, $0.0538 / 1M cached (4.68x out:in).
+  #
+  # THESE ASSUME THE SPOT BID KEEPS WINNING (owner decision, 2026-09-16: attribution
+  # should reflect what we actually pay). p5.48xlarge ON-DEMAND is $98.32/h -- 4.2x
+  # the $23.29 spot rate above -- so if this worker ever runs on demand, every
+  # figure here understates real cost by 4.2x:
+  #     on-demand equivalent: $2.2716 / 1M in, $10.6393 / 1M out
+  # That is the exposure, not a reason to change: re-derive if the fallback becomes
+  # the steady state, and note that spot prices drift even while spot is winning.
+  #
+  # RE-DERIVE when the spot price or the instance type changes. The same numbers
+  # must also exist in /opt/llmstack/model_prices.json under BOTH
+  # "deepseek-v41-flash" and "hosted_vllm/deepseek-v41-flash" -- LiteLLM prices from
+  # that catalogue, and a missing entry records $0 spend SILENTLY (it did, until today).
+  #
+  # Sanity check, in case these ever look wrong: GLM-5.3-Flash was priced the same
+  # way off a $25.00/h g7e, and back-solving its numbers implies 2,536 tok/s decode
+  # against the 2,567 measured here -- 1.2% apart. Two independent derivations
+  # agreeing is why the DeepSeek figures land close to the GLM ones they replaced.
+  - model_name: deepseek-v41-flash
+    litellm_params:
+      model: hosted_vllm/deepseek-v41-flash
+      # 2026-09-21: us-west-1 ran out of p5 capacity; the worker was rebuilt in
+      # us-east-2a. THE WORKER IP LIVES IN TWO FILES on this box -- here and in
+      # prometheus.yml's static target. The cutover changed only this one, and
+      # Grafana went blank for a day. ops/fleet/migrate/cutover-worker.sh now
+      # does both; if you edit either by hand, recreate the container rather
+      # than SIGHUP -- `sed -i` replaces the inode and docker binds files by
+      # inode, so the container keeps reading the file you think you edited.
+      # (previous: 172.31.3.254, us-west-1c, i-001b8f861b5eb67a7)
+      api_base: http://172.31.0.246:8001/v1
+      api_key: none
+      max_parallel_requests: 32
+      rpm: 600
+      # TESTED AND REJECTED as the interim for Codex, recorded so nobody
+      # re-derives it. `use_chat_completions_api: true` here makes LiteLLM
+      # translate /v1/responses into a chat completion
+      # (_bridges_to_chat_completions, litellm/responses/main.py:394) instead of
+      # passing it to vLLM's native Responses endpoint, which does route around
+      # the tokenizer's input_text rejection -- verified streaming,
+      # non-streaming and a full tool round trip against this engine.
+      #
+      # It still does not work for Codex. LiteLLM forwards the whole `reasoning`
+      # OBJECT as `reasoning_effort` when it has more than the one key:
+      #   reasoning={"effort":"high"}                 200
+      #   reasoning={"effort":"high","summary":"auto"} 400 literal_error,
+      #                                                "input: <dict of 2 items>"
+      # Codex always sends effort AND summary, so every turn 400s on a different
+      # line than before. Fixing that at the proxy means dropping the caller's
+      # summary request -- a second workaround stacked on the first, for a path
+      # whose reasoning fidelity is already worse (one summary chunk instead of
+      # incremental reasoning_text deltas).
+      #
+      # The fix is ops/box/patches/dsv41-0921/ in the engine, plus the
+      # reasoning.effort branch in clamp_reasoning_effort.py which is needed on
+      # the native path regardless.
+      # use_chat_completions_api: true
+      input_cost_per_token: 2.836512e-07
+      output_cost_per_token: 1.328531e-06
+      cache_read_input_token_cost: 2.836512e-08
+    model_info:
+      # TEMPLATE ONLY, NOT A ROUTE (2026-09-23). This entry can never be deleted:
+      # hunter.py's load_template() reads the deployment SHAPE -- provider prefix,
+      # pricing in both places, supported_endpoints -- from exactly here, and
+      # SystemExits without it. But real workers are registered at runtime through
+      # /model/new under their INSTANCE ID, so this must stop taking traffic or a
+      # replaced worker leaves a deployment pointing at a dead IP, and roughly half
+      # of all requests eat a ~7 s connect timeout before retrying.
+      #
+      # `blocked: true` is how. /model/block cannot do it -- LiteLLM answers
+      # "Cannot edit config-based model" -- so the flag has to live in YAML.
+      # VERIFIED, not assumed: a temp container with this flag served 12/12 probes
+      # from the instance-id deployment and 0 from this one.
+      #
+      # hunter.load_template() strips `blocked` before copying the shape. Without
+      # that, every worker would inherit it and the whole fleet would register and
+      # route nothing.
+      blocked: true
+      # Still "usw1" after the move to us-east-2, on purpose: this string is the
+      # deployment id LiteLLM cools down and prints in "No deployments available
+      # ... cooldown_list=['ds-p5-usw1']". Renaming it is a live id change for
+      # zero benefit. Read it as "the hand-wired deployment", not as a region.
+      id: ds-p5-usw1
+      supported_endpoints: ["/v1/messages", "/v1/responses", "/v1/chat/completions"]
+      input_cost_per_token: 2.836512e-07
+      output_cost_per_token: 1.328531e-06
+      cache_read_input_token_cost: 2.836512e-08
+      # 10 s, NOT the fleet's 300 -- and the difference is a team-wide outage.
+      # A cooldown is a way of saying "route elsewhere"; with ONE deployment there
+      # is no elsewhere, so it only converts a recovering engine into a blackout.
+      # 2026-09-17: the Mooncake connector asserted and killed the engine at
+      # 04:33. systemd restarted it 30 s later and it served again at 04:40 -- but
+      # every request during the ~6 min weight load hit the worker nginx's 502 and
+      # re-armed a 300 s cooldown, so the proxy went on answering "No deployments
+      # available" AFTER the engine was healthy. The engine was down 7 minutes; the
+      # team was down longer. Raise this back to 300 the moment a second worker
+      # exists -- with somewhere to route, a long cooldown is correct again.
+      cooldown_time: 10
+      allowed_fails_policy: {ServiceUnavailableErrorAllowedFails: 0, BadGatewayErrorAllowedFails: 0}
+
+litellm_settings:
+  # Langfuse v4 => OTEL integration (NOT success_callback:["langfuse"], which
+  # pins the v2 SDK). "prometheus" is what exposes /metrics at all.
+  # strip_server_tools: drops Anthropic hosted tools (web_search_20250305 ...)
+  # that vLLM /v1/messages rejects with 400 -- see /app/strip_server_tools.py
+  # clamp_reasoning_effort: DeepSeek-V4.1 accepts only none/low/high/xhigh/max
+  # (or an int 1-100 in chat_template_kwargs) and 400s on everything else.
+  # Codex and Cursor default to "medium". Translated to the nearest valid level
+  # at the proxy so every client keeps its own defaults -- see
+  # /app/clamp_reasoning_effort.py.
+  # worker_unavailable: turns "Cannot connect to host 172.31.0.246:8001
+  # ssl:<ssl.SSLContext object at 0x...>" into a 503 that says the spot worker is
+  # restarting and comes back by itself. Two reasons: that string tells an
+  # engineer nothing actionable, and it ships the worker's private IP to every
+  # client on every failure. It ONLY rewrites unavailability -- a 400 from the
+  # model, a bad key or a rate limit keeps its own precise message, because
+  # rewriting those sends someone to look at infrastructure over a request bug.
+  # The original error is untouched in metadata.error_information, which is what
+  # incident reconstruction reads. See /app/worker_unavailable.py.
+  # cap_images: keeps the newest IMAGE_CAP images, markers the older ones.
+  # Replaces strip_images, which markered EVERY image back when the engine was
+  # text-only. The engine serves images now, but --limit-mm-per-prompt applies to
+  # the whole prompt and Claude Code resends the conversation every turn, so
+  # images accumulate until any fixed cap 400s the turn. Trimming at the proxy
+  # means the request always succeeds and the newest images -- the ones the
+  # current question is about -- are the ones kept.
+  callbacks: ["langfuse_otel", "prometheus", "strip_server_tools.proxy_handler_instance",
+              "clamp_reasoning_effort.proxy_handler_instance",
+              "cap_images.proxy_handler_instance",
+              "worker_unavailable.proxy_handler_instance"]
+  # METRICS-ONLY POLICY: redacts messages[].content, prompt/input,
+  # tool_calls[].function.arguments, reasoning_content, thinking_blocks,
+  # streaming objects and ResponsesAPI output text.
+  turn_off_message_logging: true
+  drop_params: true
+  request_timeout: 3600
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/DATABASE_URL
+  # general_settings, NOT litellm_settings. Default is already false; pinned
+  # because the metrics-only policy depends on it.
+  store_prompts_in_spend_logs: false
+  # Fleet: deployments added via /model/new persist in LiteLLM_ProxyModelTable
+  # and are loaded without a restart; the hub entries above stay in YAML.
+  store_model_in_db: true

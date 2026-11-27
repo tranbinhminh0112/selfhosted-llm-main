@@ -1,0 +1,49 @@
+# /opt/llmstack/prometheus.yml
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  # vLLM: the interesting series -- generation/prompt token counters (TPS),
+  # KV cache usage, prefix cache hit rate (measured worth +62%, the largest
+  # single throughput factor found), spec-decode acceptance per draft position,
+  # TTFT / inter-token latency histograms, preemptions.
+  - job_name: vllm
+    metrics_path: /metrics
+    static_configs:
+      # Tokyo's local engine is GONE (box resized g7e.24xlarge -> r7i.xlarge on
+      # 2026-09-16); the hub is a pure gateway now. The engine is the us-east-2
+      # p5 worker, scraped over VPC peering through its drain-aware nginx --
+      # which passes /metrics through even while draining, on purpose, so an
+      # interrupted worker still reports the truth.
+      # 2026-09-22: AWS reclaimed this worker at 10:02:24 GMT and us-east-2
+      # capacity came back the same morning, so it was restarted in place rather
+      # than migrated. An ap-northeast-1c replacement was launched and abandoned
+      # mid-provision when Ohio recovered -- see ops/fleet/migrate/apne1.md for
+      # what it found, because the next reclaim should go there.
+      #
+      # `box` SHOULD be region-free. It has been p5-usw1 then p5-use2, and every
+      # rename starts a new Prometheus series, so each move silently breaks
+      # dashboard continuity. Left as-is only because the box is serving and the
+      # relabel is not worth a scrape gap; change it at the next worker rebuild.
+      - targets: ['172.31.0.246:8001']
+        labels: {box: 'p5-use2', region: us-east-2, model: deepseek-v41-flash}
+    # FLEET: glm-spot-hunter writes worker targets here once it runs; until then
+    # the static entry above is the only engine. Missing dir = no targets, not an
+    # error, so this is safe to leave in place.
+    file_sd_configs:
+      - files: ['/etc/prometheus/targets/*.json']
+
+  # LiteLLM's /metrics requires the master key -- without this the target
+  # scrapes 401 and every per-user/per-key series is silently missing.
+  - job_name: litellm
+    metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/litellm_token
+    static_configs:
+      - targets: ['litellm:4000']
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ['localhost:9090']

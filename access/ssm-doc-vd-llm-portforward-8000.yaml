@@ -1,0 +1,52 @@
+---
+# vd-llm-portforward-8000
+#
+# Custom Session document: forward ONLY to the instance's own loopback :8000
+# (vLLM). No shell. No pivot to other hosts or ports.
+#
+# WHY THERE IS NO `host` KEY -- this is load-bearing, do not "fix" it:
+#   amazon-ssm-agent agent/session/plugins/port/port.go
+#     validateParameters(): if portParameters.Host == "" { return }
+#     DialCall():           if host == "" { net.JoinHostPort("localhost", portNumber) }
+#   Omitting `host` makes "the instance's own loopback" the ONLY reachable
+#   destination -- that is the code path, not a policy. It is also the branch
+#   AWS's own AWS-StartPortForwardingSession uses, so AWS cannot break it
+#   without breaking their own product.
+#
+#   Writing `host: 127.0.0.1` instead is a TIME BOMB. From agent 3.3.5068.0:
+#     isDeniedAddressClass(ip) -> ip.IsLoopback() || ip.IsUnspecified()
+#   which rejects an explicit loopback host with
+#     "Forwarding to IP address 127.0.0.1 is forbidden."
+#   This box is on 3.3.4793.0 and SSM Agent AUTO-UPDATES, so it would work
+#   today and fail later, presenting as a model outage.
+#   (Version claim is source-read, not live-verified. Omitting host is safe
+#   either way -- neither variant exposes a host parameter.)
+#
+# `type: LocalPortForwarding` is REQUIRED. session-manager-plugin
+#   portsession.go falls through to StandardStreamForwarding otherwise, which
+#   pipes stdin/stdout and never opens a local listener -- the tunnel silently
+#   does not exist.
+#
+# `portNumber` MUST be a quoted string: the agent unmarshals into
+#   PortParameters{ PortNumber string }; unquoted 8000 is an int and fails
+#   with "Unable to remarshal session properties".
+
+schemaVersion: '1.0'
+description: Port-forward to the vLLM endpoint on the instance loopback (:8000). Destination is fixed by this document and cannot be supplied by the caller.
+sessionType: Port
+
+parameters:
+  localPortNumber:
+    type: String
+    description: "(Optional) Port to open on YOUR machine. Client-side only; cannot influence the destination. Use 0 to let the client pick a free port."
+    default: '8000'
+    allowedPattern: '^(0|102[4-9]|10[3-9][0-9]|1[1-9][0-9]{2}|[2-9][0-9]{3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$'
+
+properties:
+  # Literals: no {{ }} placeholder means nothing for the service to substitute,
+  # so no client input can reach them. `host` is absent entirely.
+  portNumber: '8000'
+  type: LocalPortForwarding
+  # The ONLY placeholder. Consumed by session-manager-plugin on the engineer's
+  # own laptop: net.Listen("tcp", "localhost:"+localPortNumber).
+  localPortNumber: '{{ localPortNumber }}'

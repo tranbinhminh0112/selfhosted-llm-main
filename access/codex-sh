@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC1090  # sh-tunnel-ensure is resolved from PATH at runtime
+#
+# codex-sh -- OpenAI Codex CLI against the self-hosted LLM endpoint.
+#
+# RENAMED 2026-09-16 (was codex-glm). The provider id in ~/.codex/config.toml
+# changed glm_local -> selfhosted at the same time, so this script appends a
+# new [model_providers.selfhosted] block and your old [model_providers.glm_local]
+# block is left behind, inert. Delete it by hand if you want a tidy config;
+# nothing reads it once --config model_provider=selfhosted is passed below.
+#
+# Codex 0.153.0 talks to /v1/responses, NOT /v1/chat/completions -- wire_api =
+# "chat" was removed upstream. Our LiteLLM deployment routes /v1/responses
+# natively to vLLM (hosted_vllm provider ships HostedVLLMResponsesAPIConfig), so
+# no translation happens and reasoning/tool blocks survive intact.
+#
+# CORRECTED 2026-09-21: that last sentence was written from LiteLLM's provider
+# table, not from a request, and it was false for five days. DeepSeek-V4.1's
+# tokenizer rejected the Responses API's "input_text" content parts outright --
+# every Codex turn 400ed before inference, 0 successes in the spend table since
+# the model replaced GLM-5.3. Fixed in the engine (ops/box/patches/dsv41-0921/);
+# see FINDINGS.md 2026-09-21. If Codex 400s with "supports text and image
+# content only", this box is running an engine that predates that patch.
+set -uo pipefail
+# Locate the shared tunnel helper: next to this script, then on PATH.
+# Copying a wrapper without it should fail with a usable message, not a
+# "command not found" for an internal function.
+_sh_here="$(dirname "$(readlink -f "$0")")"
+if   [ -r "$_sh_here/sh-tunnel-ensure" ]; then . "$_sh_here/sh-tunnel-ensure"
+elif command -v sh-tunnel-ensure >/dev/null 2>&1; then . "$(command -v sh-tunnel-ensure)"
+else
+  echo "$(basename "$0"): missing sh-tunnel-ensure (expected beside this script or on PATH)" >&2
+  echo "  copy access/sh-tunnel-ensure into the same directory" >&2
+  exit 1
+fi
+
+command -v codex >/dev/null || {
+  echo "codex-sh: codex is not installed." >&2
+  echo "  npm i -g @openai/codex   (then re-run)" >&2
+  exit 1; }
+
+sh_ensure_tunnel || exit 1
+KEY="$(sh_read_key)" || exit 1
+
+CFG="$HOME/.codex/config.toml"
+if ! grep -q "selfhosted" "$CFG" 2>/dev/null; then
+  echo "codex-sh: adding the selfhosted provider to $CFG" >&2
+  mkdir -p "$HOME/.codex"
+  # NOTE: model_provider / model_providers are IGNORED in a project-level
+  # .codex/config.toml -- they must live in ~/.codex/config.toml.
+  cat >> "$CFG" <<EOF
+
+[model_providers.selfhosted]
+name = "DeepSeek-V4.1-Flash (self-hosted)"
+base_url = "http://localhost:${SH_PORT}/v1"
+env_key = "SH_API_KEY"
+EOF
+fi
+
+export SH_API_KEY="$KEY"
+# Selected per-invocation rather than written as the global default, so your
+# normal Codex setup is untouched.
+exec codex --config model=deepseek-v41-flash --config model_provider=selfhosted "$@"

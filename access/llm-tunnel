@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+#
+# llm-tunnel - hold an SSM port-forward to the self-hosted LLM endpoint.
+#
+# Calls the CUSTOM session document vd-llm-portforward-8000. The destination
+# (the instance's own loopback :8000) is a LITERAL inside that document. It is
+# not passed here and it CANNOT be passed here: the document declares no `host`
+# and no `portNumber` parameter, so supplying either returns InvalidParameters.
+# That is the entire security control. Do NOT "fix" a failure by switching back
+# to AWS-StartPortForwardingSessionToRemoteHost -- that document takes a
+# caller-supplied host, which is a pivot to the whole VPC and to IMDS
+# credential theft, and it is explicitly Denied by the role policy anyway.
+#
+# Reconnect loop exists because Session Manager kills idle sessions (default 20
+# minutes of no traffic). An agentic coding session goes quiet while the human
+# reads, so without this the tunnel dies mid-task and the CLI reports a
+# connection error that looks like a model failure.
+#
+#   llm-tunnel            # foreground, ctrl-c to stop
+#   llm-tunnel --once     # single session, no reconnect (for debugging)
+#
+set -uo pipefail
+
+INSTANCE="${LLM_INSTANCE:-i-0e3e65d6d93b01d6a}"
+REGION="${LLM_REGION:-ap-northeast-1}"
+PROFILE="${LLM_PROFILE:-llm}"
+DOCUMENT="${LLM_DOCUMENT:-vd-llm-portforward-8000}"
+LOCAL_PORT="${LLM_LOCAL_PORT:-19443}"
+# NOTE: there is deliberately no LLM_REMOTE_HOST / LLM_REMOTE_PORT. Those knobs
+# used to exist and were the pivot. They now live in the SSM document.
+
+die() { echo "llm-tunnel: $*" >&2; exit 1; }
+
+command -v aws >/dev/null || die "aws CLI not found"
+command -v session-manager-plugin >/dev/null \
+  || die "session-manager-plugin not installed
+  https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html"
+
+# Multiplexed (concurrent) connections need plugin >= 1.1.70; the agent's
+# muxSupportedClientVersion is "1.1.70". Below that the plugin falls back to
+# BasicPortForwarding, which serves ONE TCP connection and then streams it, so
+# a second parallel request from an agentic client hangs forever and gets
+# misdiagnosed as an inference failure. Warn, do not block.
+plugin_ver="$(session-manager-plugin --version 2>/dev/null | tr -d '[:space:]')"
+if [[ -n "$plugin_ver" ]]; then
+  if [[ "$(printf '%s\n1.1.70\n' "$plugin_ver" | sort -V | head -1)" != "1.1.70" ]]; then
+    echo "llm-tunnel: WARNING session-manager-plugin ${plugin_ver} < 1.1.70." >&2
+    echo "llm-tunnel: concurrent requests will HANG (no multiplexing). Upgrade the plugin." >&2
+  fi
+fi
+
+# Fail loudly on a stale cert rather than looping on an auth error forever.
+aws sts get-caller-identity --profile "$PROFILE" --region "$REGION" >/dev/null 2>&1 \
+  || die "no valid credentials for profile '$PROFILE'.
+  Check:  aws --profile $PROFILE sts get-caller-identity
+  Common cause: expired Roles Anywhere certificate."
+
+if ss -ltn 2>/dev/null | grep -q ":${LOCAL_PORT} " || \
+   lsof -iTCP:"${LOCAL_PORT}" -sTCP:LISTEN >/dev/null 2>&1; then
+  die "local port ${LOCAL_PORT} is already in use (another tunnel running?)"
+fi
+
+start_session() {
+  # localPortNumber is the ONLY parameter, and it binds a socket on THIS
+  # machine. It cannot influence the destination.
+  aws ssm start-session \
+    --target "$INSTANCE" \
+    --region "$REGION" \
+    --profile "$PROFILE" \
+    --document-name "$DOCUMENT" \
+    --parameters "{\"localPortNumber\":[\"${LOCAL_PORT}\"]}"
+}
+
+trap 'echo; echo "llm-tunnel: stopped."; exit 0' INT TERM
+
+if [[ "${1:-}" == "--once" ]]; then
+  start_session
+  exit $?
+fi
+
+echo "llm-tunnel: http://localhost:${LOCAL_PORT}  (nginx auth proxy -> LiteLLM -> vLLM)  ->  ${INSTANCE} vLLM :8000 (${REGION}) via ${DOCUMENT}"
+backoff=2
+while true; do
+  start_session
+  rc=$?
+  # A clean exit still means the tunnel is gone; reconnect either way.
+  echo "llm-tunnel: session ended (rc=${rc}), reconnecting in ${backoff}s..." >&2
+  sleep "$backoff"
+  backoff=$(( backoff < 30 ? backoff * 2 : 30 ))
+done

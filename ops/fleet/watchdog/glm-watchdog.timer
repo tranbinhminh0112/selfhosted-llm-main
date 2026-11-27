@@ -1,0 +1,14 @@
+[Unit]
+Description=Run the GPU worker watchdog every 2 minutes
+
+[Timer]
+# 2 minutes: fast enough that the 15-minute grace window is measured with
+# reasonable resolution, slow enough that a /health probe never looks like
+# traffic. The grace window, not this interval, is what decides anything.
+OnBootSec=3min
+OnUnitActiveSec=2min
+AccuracySec=30s
+Unit=glm-watchdog.service
+
+[Install]
+WantedBy=timers.target

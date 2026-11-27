@@ -1,0 +1,26 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "RolesAnywhereAssumeWithSignedCert",
+      "Effect": "Allow",
+      "Principal": { "Service": "rolesanywhere.amazonaws.com" },
+      "Action": [
+        "sts:AssumeRole",
+        "sts:TagSession",
+        "sts:SetSourceIdentity"
+      ],
+      "Condition": {
+        "ArnEquals": {
+          "aws:SourceArn": "arn:aws:rolesanywhere:ap-southeast-1:732453274469:trust-anchor/39b79052-e90f-4762-aade-952a1a2c065b"
+        },
+        "StringEquals": {
+          "aws:PrincipalTag/x509Issuer/CN": "REPLACE_WITH_YOUR_CA_COMMON_NAME"
+        },
+        "StringLike": {
+          "aws:PrincipalTag/x509Subject/OU": "vd-dataplatform-*"
+        }
+      }
+    }
+  ]
+}

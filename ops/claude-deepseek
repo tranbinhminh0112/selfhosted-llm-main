@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+#
+# claude-deepseek -- Claude Code against the DeepSeek-V4.1-Flash canary.
+#
+# ADMIN / EVALUATION ONLY. This is NOT the team path and must not be handed out:
+#   * it talks to RAW vLLM on the p5 spot box, with NO LiteLLM in front -- so no
+#     API key, no per-person attribution, no spend log, and none of the prompt
+#     redaction the metrics-only policy relies on. (Nothing records prompt
+#     content either: vLLM does not log request bodies. But nothing accounts for
+#     it, so keep it to your own evaluation.)
+#   * it reaches the box over SSM with the `rs` (reserved) role, which only the
+#     owner holds. The team's `llm` profile has no rights in us-west-1 at all.
+#   * the box is a SPOT instance and is stopped between experiments. Expect this
+#     script to tell you it is down more often than not.
+#
+# Compare access/claude-sh, which is the team path: LiteLLM, keys, attribution.
+#
+# Everything the model serves is discovered at runtime from /v1/models, so a
+# relaunch with a different served-model-name or --max-model-len needs no edit.
+set -uo pipefail
+
+DS_INSTANCE="${DS_INSTANCE:-i-001b8f861b5eb67a7}"
+DS_REGION="${DS_REGION:-us-west-1}"
+DS_PROFILE="${DS_PROFILE:-rs}"
+DS_REMOTE_PORT="${DS_REMOTE_PORT:-8000}"
+# 19445: clear of the team tunnel (19443) and the admin tunnel block (19430-19435).
+DS_PORT="${DS_PORT:-19445}"
+PIDFILE="${XDG_RUNTIME_DIR:-$HOME/.cache}/claude-deepseek.pid"
+LOGFILE="${TMPDIR:-/tmp}/claude-deepseek-tunnel.log"
+
+up() { curl -sf -m 3 "http://localhost:${DS_PORT}/health" >/dev/null 2>&1; }
+
+if ! up; then
+  if ss -ltn 2>/dev/null | grep -q ":${DS_PORT} "; then
+    echo "claude-deepseek: localhost:${DS_PORT} is in use but not answering /health." >&2
+    echo "  Stop whatever holds it, or set DS_PORT." >&2
+    exit 1
+  fi
+  command -v aws >/dev/null || { echo "claude-deepseek: aws CLI not found" >&2; exit 1; }
+  command -v session-manager-plugin >/dev/null || {
+    echo "claude-deepseek: session-manager-plugin not found" >&2; exit 1; }
+
+  # AWS-StartPortForwardingSessionToRemoteHost with host=localhost forwards a
+  # port ON the instance. The plain AWS-StartPortForwardingSession document is
+  # deliberately NOT in the rs policy; this one is.
+  echo "claude-deepseek: opening SSM tunnel to ${DS_INSTANCE} (${DS_REGION}) ..." >&2
+  setsid nohup aws --profile "$DS_PROFILE" --region "$DS_REGION" ssm start-session \
+      --target "$DS_INSTANCE" \
+      --document-name AWS-StartPortForwardingSessionToRemoteHost \
+      --parameters "host=localhost,portNumber=${DS_REMOTE_PORT},localPortNumber=${DS_PORT}" \
+      >"$LOGFILE" 2>&1 </dev/null &
+  echo $! > "$PIDFILE"
+  for _ in $(seq 1 20); do sleep 1; up && break; done
+fi
+
+if ! up; then
+  echo "claude-deepseek: no engine on localhost:${DS_PORT}. Tunnel log:" >&2
+  tail -4 "$LOGFILE" >&2
+  echo "  Most likely the spot box is stopped. Check, and start it if you want it:" >&2
+  echo "    aws --profile ${DS_PROFILE} --region ${DS_REGION} ec2 describe-instances \\" >&2
+  echo "      --instance-ids ${DS_INSTANCE} --query 'Reservations[0].Instances[0].State.Name' --output text" >&2
+  echo "    aws --profile ${DS_PROFILE} --region ${DS_REGION} ec2 start-instances --instance-ids ${DS_INSTANCE}" >&2
+  echo "  After a start the checkpoint re-downloads and the engine boots: ~12 min." >&2
+  rm -f "$PIDFILE"
+  exit 1
+fi
+
+# Ask the server what it is serving rather than hard-coding it: the canary gets
+# relaunched with different flags, and a stale model id here would 404 every turn.
+read -r DS_MODEL DS_CTX <<<"$(curl -sf -m 5 "http://localhost:${DS_PORT}/v1/models" \
+  | python3 -c 'import sys,json; d=json.load(sys.stdin)["data"][0]; print(d["id"], d.get("max_model_len") or 262144)')" \
+  || { echo "claude-deepseek: /v1/models did not answer" >&2; exit 1; }
+
+# vLLM rejects prompt + max_tokens > max_model_len and Claude Code RETRIES the
+# resulting error, so keep the pair comfortably under it (~87%): the compact
+# window plus one full output must still fit.
+DS_OUT=$(( DS_CTX / 8 ))
+DS_COMPACT=$(( DS_CTX * 3 / 4 ))
+
+command -v claude >/dev/null || { echo "claude-deepseek: claude not found on PATH" >&2; exit 1; }
+echo "claude-deepseek: ${DS_MODEL} @ localhost:${DS_PORT} (ctx ${DS_CTX}, out ${DS_OUT})" >&2
+
+export ANTHROPIC_BASE_URL="http://localhost:${DS_PORT}"
+# vLLM here runs without --api-key, but Claude Code refuses to start without a
+# token. Any non-empty string works and none is checked.
+export ANTHROPIC_AUTH_TOKEN="${DS_TOKEN:-canary-no-auth}"
+export ANTHROPIC_MODEL="$DS_MODEL"
+export ANTHROPIC_SMALL_FAST_MODEL="$DS_MODEL"    # only one model is served
+export CLAUDE_CODE_MAX_CONTEXT_TOKENS="$DS_CTX"
+export CLAUDE_CODE_MAX_OUTPUT_TOKENS="$DS_OUT"
+export CLAUDE_CODE_AUTO_COMPACT_WINDOW="$DS_COMPACT"
+
+# DeepSeek-V4.1 thinks by default (effort 50) and there is no way to turn it off
+# from the Anthropic wire format: {"thinking":{"type":"disabled"}} is IGNORED by
+# this server, and only chat_template_kwargs {"thinking": false} suppresses the
+# trace -- which Claude Code cannot send. Measured: a trivial prompt still emits
+# a ~60-character trace, so unlike GLM a small max_tokens does NOT starve the
+# answer. Leave MAX_THINKING_TOKENS unset and expect a think block every turn.
+export CLAUDE_STREAM_IDLE_TIMEOUT_MS=180000
+export API_TIMEOUT_MS=1800000
+export API_FORCE_IDLE_TIMEOUT=0
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+
+# WebSearch/WebFetch are Anthropic-HOSTED tools: Claude Code puts
+# {"type":"web_search_20250305",...} in the tools array and vLLM rejects the
+# whole request (400, "input_schema Field required"). Tokyo has a LiteLLM hook
+# that strips them; this raw endpoint does not, so not offering them is the
+# only defence.
+exec claude --disallowedTools "WebSearch,WebFetch" "$@"

@@ -1,0 +1,18 @@
+{
+    "schemaVersion": "1.0",
+    "description": "Port-forward to the vLLM endpoint on the instance loopback (127.0.0.1:8000). Destination is fixed by this document and cannot be supplied by the caller.",
+    "sessionType": "Port",
+    "parameters": {
+        "localPortNumber": {
+            "type": "String",
+            "description": "(Optional) Port to open on YOUR machine. Client-side only; it cannot influence the destination. Use 0 to let the client pick a free port.",
+            "default": "8000",
+            "allowedPattern": "^(0|102[4-9]|10[3-9][0-9]|1[1-9][0-9]{2}|[2-9][0-9]{3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$"
+        }
+    },
+    "properties": {
+        "portNumber": "8000",
+        "type": "LocalPortForwarding",
+        "localPortNumber": "{{ localPortNumber }}"
+    }
+}

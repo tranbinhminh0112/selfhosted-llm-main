@@ -1,0 +1,28 @@
+[Unit]
+Description=Restore the vLLM engine after a stop/start (re-fetch checkpoint, then start the unit)
+Requires=docker.service dlami-nvme.service
+After=docker.service dlami-nvme.service network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Download (~2 min) + weight load (~6 min) + headroom. The script's own health
+# wait is capped at 15 min, so this only bounds a pathological download.
+TimeoutStartSec=3600
+# OPTIONAL, and the leading '-' means the unit still starts without it.
+# Drop a single line `HF_TOKEN=hf_...` in here, mode 0600 root:root, to
+# authenticate the checkpoint pull. It is not in the repo and must not be.
+#
+# WHY IT IS WORTH DOING. The checkpoint is a 476 GB HuggingFace download on
+# every boot where the instance store was wiped, and anonymous pulls are rate
+# limited. Measured on the same box, same file:
+#     2026-09-22   155 s   (~3.1 GB/s)
+#     2026-09-23   >340 s  (~1.2 GB/s)  -- same path, anonymous, throttled
+# That is minutes added to every morning's recovery, and it gets worse as the
+# pull competes with everyone else's anonymous traffic. A token is the cheapest
+# fix available and changes nothing else.
+EnvironmentFile=-/etc/glm/hf-token
+ExecStart=/usr/local/bin/restore-engine.sh
+
+[Install]
+WantedBy=multi-user.target

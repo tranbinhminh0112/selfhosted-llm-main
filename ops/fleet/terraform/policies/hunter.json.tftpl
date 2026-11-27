@@ -1,0 +1,94 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "Inventory",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:DescribeRegions",
+        "ec2:DescribeInstances",
+        "ec2:DescribeInstanceStatus",
+        "ec2:DescribeInstanceTypes",
+        "ec2:DescribeInstanceTypeOfferings",
+        "ec2:DescribeSpotPriceHistory",
+        "ec2:DescribeSpotInstanceRequests",
+        "ec2:DescribeLaunchTemplates",
+        "ec2:DescribeLaunchTemplateVersions",
+        "ec2:DescribeSubnets",
+        "ec2:DescribeAvailabilityZones",
+        "ec2:DescribeImages",
+        "ec2:DescribeTags",
+        "ec2:GetSpotPlacementScores"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "RunInstancesFromFleetTemplates",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": "arn:aws:ec2:*:${account_id}:launch-template/*",
+      "Condition": { "StringEquals": { "ec2:ResourceTag/glm-fleet": "${fleet_tag}" } }
+    },
+    {
+      "Sid": "RunInstancesPlumbing",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": [
+        "arn:aws:ec2:*:${account_id}:subnet/*",
+        "arn:aws:ec2:*:${account_id}:network-interface/*",
+        "arn:aws:ec2:*:${account_id}:volume/*",
+        "arn:aws:ec2:*:${account_id}:security-group/*",
+        "arn:aws:ec2:*:${account_id}:key-pair/*",
+        "arn:aws:ec2:*::image/*"
+      ]
+    },
+    {
+      "Sid": "RunInstancesTaggedWorker",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": [
+        "arn:aws:ec2:*:${account_id}:instance/*",
+        "arn:aws:ec2:*:${account_id}:spot-instances-request/*"
+      ],
+      "Condition": { "StringEquals": { "aws:RequestTag/glm-role": "worker" } }
+    },
+    {
+      "Sid": "TagOnLaunch",
+      "Effect": "Allow",
+      "Action": "ec2:CreateTags",
+      "Resource": "arn:aws:ec2:*:${account_id}:*/*",
+      "Condition": { "StringEquals": { "ec2:CreateAction": "RunInstances" } }
+    },
+    {
+      "Sid": "TagWorkers",
+      "Effect": "Allow",
+      "Action": "ec2:CreateTags",
+      "Resource": [
+        "arn:aws:ec2:*:${account_id}:instance/*",
+        "arn:aws:ec2:*:${account_id}:spot-instances-request/*"
+      ],
+      "Condition": { "StringEquals": { "ec2:ResourceTag/glm-role": "worker" } }
+    },
+    {
+      "Sid": "ControlWorkers",
+      "Effect": "Allow",
+      "Action": ["ec2:StopInstances", "ec2:StartInstances", "ec2:TerminateInstances"],
+      "Resource": "arn:aws:ec2:*:${account_id}:instance/*",
+      "Condition": { "StringEquals": { "ec2:ResourceTag/glm-role": "worker" } }
+    },
+    {
+      "Sid": "CancelWorkerSpotRequests",
+      "Effect": "Allow",
+      "Action": "ec2:CancelSpotInstanceRequests",
+      "Resource": "arn:aws:ec2:*:${account_id}:spot-instances-request/*",
+      "Condition": { "StringEquals": { "ec2:ResourceTag/glm-role": "worker" } }
+    },
+    {
+      "Sid": "PassWorkerRole",
+      "Effect": "Allow",
+      "Action": "iam:PassRole",
+      "Resource": "${worker_role_arn}",
+      "Condition": { "StringEquals": { "iam:PassedToService": "ec2.amazonaws.com" } }
+    }
+  ]
+}

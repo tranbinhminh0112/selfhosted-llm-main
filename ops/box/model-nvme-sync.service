@@ -1,0 +1,19 @@
+[Unit]
+Description=Mirror GLM model weights from EBS to ephemeral NVMe
+Documentation=man:rsync(1)
+# The ephemeral stripe is created and mounted by dlami-nvme.service; without
+# this ordering the sync would race the mount and bail on the mountpoint check.
+Requires=dlami-nvme.service
+After=dlami-nvme.service
+ConditionPathIsDirectory=/home/ubuntu/glm-5-3-flash
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/sync-model-to-nvme.sh
+# ~306 GiB at EBS read speed (~672 MB/s) is roughly 8 minutes; allow headroom.
+TimeoutStartSec=3600
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

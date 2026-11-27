@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+#
+# admin-tunnel -- forward the GLM box's management UIs to localhost.
+#
+# ADMIN ONLY. This is NOT the team path. It goes over `llm.rs`, which is a real
+# shell login using the rs (reserved) Roles Anywhere role. The
+# team's `llm` role cannot reach any of these ports -- its SSM document forwards
+# only to 127.0.0.1:8000 -- and that is deliberate.
+# Do not copy this into access/, and do not hand it to the team.
+#
+# Everything below is bound to loopback ON THE BOX, so a tunnel is the only way
+# to see it. That is the whole security model for the management plane: there is
+# no auth in front of Prometheus, and Grafana/Langfuse/MinIO are only as strong
+# as their own logins.
+#
+#   admin-tunnel              bring the tunnel up (idempotent)
+#   admin-tunnel status       what is forwarded, and is it answering
+#   admin-tunnel down         tear it down
+#   admin-tunnel --with-vllm  ALSO forward raw vLLM -- see the warning below
+#
+set -uo pipefail
+
+# llm.rs, not llm.dp: the box is tagged Owner=reserved, which removed
+# ssm:StartSession from the dp/dm/be roles (2026-09-10).
+SSH_HOST="${ADMIN_SSH_HOST:-llm.rs}"
+PIDFILE="${XDG_RUNTIME_DIR:-$HOME/.cache}/admin-tunnel.pid"
+LOGFILE="${TMPDIR:-/tmp}/admin-tunnel.log"
+
+# local:remote:label  -- local ports sit in the 194xx block alongside the team
+# endpoint on 19443, chosen to stay clear of the 3000/8000/9090 range that dev
+# servers grab by default. Hitting Grafana on localhost:3001 while your own app
+# is on 3001 is a confusing afternoon.
+MAPS=(
+  "19430:3000:Langfuse"
+  "19431:3001:Grafana"
+  "19432:4000:LiteLLM admin"
+  "19433:9090:Prometheus"
+  "19434:9091:MinIO console"
+)
+
+# Raw vLLM is OPT-IN because :8001 has NO AUTHENTICATION AT ALL. Forwarding it
+# puts an unauthenticated 320B model on your laptop's loopback, reachable by any
+# local process, and every request bypasses LiteLLM -- so no API key, no spend
+# log, no per-user attribution, and none of the prompt redaction the
+# metrics-only policy depends on. Use it to debug the engine, then take it down.
+if [[ "${1:-}" == "--with-vllm" ]]; then
+  MAPS+=("19435:8001:vLLM RAW (no auth, bypasses LiteLLM)")
+  shift
+fi
+
+CMD="${1:-up}"
+first_local="${MAPS[0]%%:*}"
+
+tunnel_pid() { [[ -r "$PIDFILE" ]] && cat "$PIDFILE" 2>/dev/null; }
+tunnel_alive() {
+  local p; p="$(tunnel_pid)" || return 1
+  [[ -n "${p:-}" ]] && kill -0 "$p" 2>/dev/null
+}
+port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && exec 3<&- ; }
+
+case "$CMD" in
+  down)
+    if tunnel_alive; then
+      # Kill by the recorded PID, never by pattern. `pkill -f ssh.*19430` also
+      # matches the shell that is running this script.
+      kill "$(tunnel_pid)" 2>/dev/null
+      sleep 1
+      tunnel_alive && kill -9 "$(tunnel_pid)" 2>/dev/null
+      echo "admin tunnel stopped"
+    else
+      echo "no admin tunnel running"
+    fi
+    rm -f "$PIDFILE"
+    exit 0 ;;
+
+  status)
+    if tunnel_alive; then
+      echo "admin tunnel up (pid $(tunnel_pid), via ${SSH_HOST})"
+    else
+      echo "admin tunnel DOWN"; [[ -e "$PIDFILE" ]] && rm -f "$PIDFILE"
+    fi
+    for m in "${MAPS[@]}"; do
+      IFS=: read -r lp rp label <<<"$m"
+      if port_open "$lp"; then s="listening"; else s="--"; fi
+      printf "  %-34s http://localhost:%-6s (box :%s)  %s\n" "$label" "$lp" "$rp" "$s"
+    done
+    exit 0 ;;
+
+  up) ;;
+  *) echo "usage: $(basename "$0") [--with-vllm] [up|down|status]" >&2; exit 2 ;;
+esac
+
+if tunnel_alive && port_open "$first_local"; then
+  echo "admin tunnel already up (pid $(tunnel_pid))"
+else
+  rm -f "$PIDFILE"
+  # Refuse to start if something already holds a local port, rather than letting
+  # ssh bind some and fail others and leave a half-working tunnel.
+  for m in "${MAPS[@]}"; do
+    lp="${m%%:*}"
+    if port_open "$lp"; then
+      echo "local port $lp is already in use -- stop it, or this tunnel would be partial" >&2
+      exit 1
+    fi
+  done
+
+  args=(-N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=6)
+  for m in "${MAPS[@]}"; do
+    IFS=: read -r lp rp _ <<<"$m"
+    args+=(-L "${lp}:127.0.0.1:${rp}")
+  done
+
+  echo "opening admin tunnel via ${SSH_HOST} ..."
+  setsid nohup ssh "${args[@]}" "$SSH_HOST" >"$LOGFILE" 2>&1 < /dev/null &
+  echo $! > "$PIDFILE"
+
+  for _ in $(seq 1 15); do
+    sleep 1
+    port_open "$first_local" && break
+  done
+  if ! port_open "$first_local"; then
+    echo "tunnel failed to come up. Log:" >&2
+    tail -5 "$LOGFILE" >&2
+    echo "  Usual cause: expired cert -> aws --profile ${AWS_PROFILE:-dp} sts get-caller-identity" >&2
+    rm -f "$PIDFILE"
+    exit 1
+  fi
+fi
+
+echo
+for m in "${MAPS[@]}"; do
+  IFS=: read -r lp rp label <<<"$m"
+  printf "  %-34s http://localhost:%s\n" "$label" "$lp"
+done
+echo
+echo "  down:   $(basename "$0") down"

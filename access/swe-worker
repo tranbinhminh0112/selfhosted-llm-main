@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC1090
+#
+# swe-worker -- hand one scoped software-engineering task to the self-hosted
+# model and get back a fixed-shape report.
+#
+# This is `deepseek-agent` plus a contract. The contract is the point: a worker
+# model given "fix the bug" will wander, rewrite neighbouring code and answer at
+# length. Scope, a verify command and a fixed report shape remove all three,
+# and the fixed shape is what keeps the orchestrator's context small -- the
+# worker read forty files, the orchestrator reads eight lines.
+#
+# USAGE
+#   swe-worker --verify "pytest -q tests/test_parse.py" \
+#              --files  "src/parse.py" \
+#              "reject empty delimiters in parse_row instead of raising IndexError"
+#
+#   swe-worker --read-only --files "ops/**" "list every unit that starts the engine"
+#
+# FLAGS
+#   --files GLOB     what the worker may touch (repeatable; default: anything)
+#   --verify CMD     command that must pass; the worker runs and iterates on it
+#   --read-only      investigate only, no edits (implies no --verify run)
+#   --dir PATH       repository root for the worker (default: cwd)
+#   --max-turns N    default 40, or 15 with --read-only
+#   --json           emit deepseek-agent's full JSON envelope instead of text
+set -uo pipefail
+
+_here="$(dirname "$(readlink -f "$0")")"
+AGENT="$_here/deepseek-agent"
+[ -x "$AGENT" ] || AGENT="$(command -v deepseek-agent 2>/dev/null)"
+[ -n "${AGENT:-}" ] && [ -x "$AGENT" ] || {
+  echo "swe-worker: deepseek-agent not found beside this script or on PATH" >&2; exit 1; }
+
+FILES=(); VERIFY=""; READONLY=0; DIR=""; MAX_TURNS=""; JSON=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --files)     FILES+=("${2:?--files needs a glob}"); shift 2 ;;
+    --verify)    VERIFY="${2:?--verify needs a command}"; shift 2 ;;
+    --read-only) READONLY=1; shift ;;
+    --dir)       DIR="${2:?--dir needs a path}"; shift 2 ;;
+    --max-turns) MAX_TURNS="${2:?--max-turns needs a number}"; shift 2 ;;
+    --json)      JSON="--json"; shift ;;
+    -h|--help)   sed -n '3,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --)          shift; break ;;
+    *)           break ;;
+  esac
+done
+
+TASK="$*"
+[ -n "${TASK// /}" ] || { echo "swe-worker: empty task" >&2; exit 2; }
+
+if [ "$READONLY" = 1 ]; then
+  MODE_TOOLS=()
+  MAX_TURNS="${MAX_TURNS:-15}"
+  SCOPE_LINE="Do not edit anything. This is an investigation."
+  VERIFY_BLOCK="VERIFY: n/a (read-only)"
+else
+  # --bash is required whenever a verify command exists, and harmless otherwise:
+  # a worker that cannot run the test cannot know whether it is finished.
+  MODE_TOOLS=(--write --bash)
+  MAX_TURNS="${MAX_TURNS:-40}"
+  SCOPE_LINE="Change as little as possible. Match the style of the surrounding code."
+  if [ -n "$VERIFY" ]; then
+    VERIFY_BLOCK="VERIFY
+Run: ${VERIFY}
+Iterate until it passes. If it still fails after 3 attempts, stop and report
+STATUS: blocked with the shortest decisive line of output. Do not edit the
+verification command, and do not weaken or delete a test to make it pass."
+  else
+    VERIFY_BLOCK="VERIFY
+No command was given. Re-read your own diff before reporting."
+  fi
+fi
+
+if [ ${#FILES[@]} -gt 0 ]; then
+  SCOPE_FILES="You may only modify: ${FILES[*]}
+Reading anything in the repository is fine. If the task cannot be done inside
+that set, stop and report STATUS: blocked saying which file you would need."
+else
+  SCOPE_FILES="No file allowlist was given. Stay inside the subtree the task names."
+fi
+
+PROMPT="You are a software-engineering worker. Execute exactly the task below.
+
+TASK
+${TASK}
+
+SCOPE
+${SCOPE_FILES}
+${SCOPE_LINE}
+Do not refactor, rename, reformat or 'improve' anything the task did not ask
+for. Do not add dependencies. Do not write new files unless the task says to.
+
+${VERIFY_BLOCK}
+
+REPORT
+Your final message must be exactly this shape and nothing else -- no preamble,
+no restatement of the task, no summary of what you read:
+
+STATUS: done | partial | blocked
+FILES: one line per file you changed, as path:line -- what changed. 'none' if none.
+VERIFY: the command -> pass | fail. On fail, the shortest decisive line.
+NOTES: at most 3 lines. Only what a reviewer must check or what you could not do.
+
+Keep the report under 15 lines. It is read by another engineer who has not seen
+the code you read."
+
+exec "$AGENT" "${MODE_TOOLS[@]}" ${DIR:+--dir "$DIR"} --max-turns "$MAX_TURNS" $JSON -- "$PROMPT"

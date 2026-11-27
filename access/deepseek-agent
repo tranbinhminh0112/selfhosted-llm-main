@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC1090  # sh-tunnel-ensure is resolved from PATH at runtime
+#
+# deepseek-agent -- run a headless Claude Code agent on the self-hosted
+# DeepSeek-V4.1-Flash endpoint, so an Opus session can delegate work to it.
+#
+# WHY A SEPARATE PROCESS. Claude Code resolves ONE ANTHROPIC_BASE_URL per
+# process. A native subagent (.claude/agents/*.md) runs inside the calling
+# process, so it always hits the same endpoint as the main session -- there is
+# no per-agent base URL or key. The only way to put a different model behind an
+# agent is to spawn a process pointed at a different endpoint. That is this.
+#
+# WHAT IT GIVES YOU. A full agent, not a completion: its own context window
+# (524288), its own tool loop, its own working directory. Opus sends a task and
+# gets back a result, paying Opus tokens only for the task and the answer -- the
+# file reads, greps and retries all happen on our own GPU.
+#
+# USAGE
+#   deepseek-agent "summarise what ops/fleet/worker/bootstrap.sh does"
+#   deepseek-agent --dir ops/box "list every file that sets a cooldown"
+#   deepseek-agent --write "fix the typo in FINDINGS.md line 12"
+#   deepseek-agent --bash --write --max-turns 40 "make pytest pass in tests/"
+#   echo "long task text" | deepseek-agent --stdin
+#
+# TOOLS ARE OFF BY DEFAULT except reading. Delegation to a cheaper model is
+# exactly when an unreviewed edit is most likely, so writing and shell access
+# are opt-in per call rather than a default someone forgets to unset.
+set -uo pipefail
+
+_sh_here="$(dirname "$(readlink -f "$0")")"
+if   [ -r "$_sh_here/sh-tunnel-ensure" ]; then . "$_sh_here/sh-tunnel-ensure"
+elif command -v sh-tunnel-ensure >/dev/null 2>&1; then . "$(command -v sh-tunnel-ensure)"
+else
+  echo "deepseek-agent: missing sh-tunnel-ensure (expected beside this script or on PATH)" >&2
+  exit 1
+fi
+
+command -v claude >/dev/null || { echo "deepseek-agent: claude not found on PATH" >&2; exit 1; }
+
+TOOLS="Read,Grep,Glob"
+PERM="default"
+DIR=""
+MAX_TURNS=25
+FORMAT="text"
+READ_STDIN=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --write)     TOOLS="$TOOLS,Edit,Write,NotebookEdit"; PERM="acceptEdits"; shift ;;
+    --bash)      TOOLS="$TOOLS,Bash"; shift ;;
+    --dir)       DIR="${2:?--dir needs a path}"; shift 2 ;;
+    --max-turns) MAX_TURNS="${2:?--max-turns needs a number}"; shift 2 ;;
+    --json)      FORMAT="json"; shift ;;
+    --stdin)     READ_STDIN=1; shift ;;
+    -h|--help)   sed -n '3,26p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --)          shift; break ;;
+    *)           break ;;
+  esac
+done
+
+if [ "$READ_STDIN" = 1 ]; then
+  PROMPT="$(cat)"
+else
+  PROMPT="$*"
+fi
+[ -n "${PROMPT// /}" ] || { echo "deepseek-agent: empty prompt" >&2; exit 2; }
+
+sh_ensure_tunnel || exit 1
+KEY="$(sh_read_key)" || exit 1
+
+[ -n "$DIR" ] && { cd "$DIR" || exit 1; }
+
+# env -i so the CALLER's Anthropic settings cannot leak in. Without it an Opus
+# session's own ANTHROPIC_* variables are inherited and the "DeepSeek" agent
+# quietly bills Opus -- the failure is invisible, because the answer still looks
+# right. HOME and PATH are passed through because claude needs both.
+exec env -i \
+  HOME="$HOME" PATH="$PATH" TERM="${TERM:-dumb}" \
+  ANTHROPIC_BASE_URL="http://localhost:${SH_PORT}" \
+  ANTHROPIC_AUTH_TOKEN="$KEY" \
+  ANTHROPIC_MODEL="deepseek-v41-flash" \
+  ANTHROPIC_SMALL_FAST_MODEL="deepseek-v41-flash" \
+  ANTHROPIC_DEFAULT_HAIKU_MODEL="deepseek-v41-flash" \
+  ANTHROPIC_DEFAULT_SONNET_MODEL="deepseek-v41-flash" \
+  ANTHROPIC_DEFAULT_OPUS_MODEL="deepseek-v41-flash" \
+  CLAUDE_CODE_MAX_CONTEXT_TOKENS=524288 \
+  CLAUDE_CODE_MAX_OUTPUT_TOKENS=65536 \
+  CLAUDE_CODE_AUTO_COMPACT_WINDOW=409600 \
+  CLAUDE_STREAM_IDLE_TIMEOUT_MS=180000 \
+  API_TIMEOUT_MS=1800000 \
+  API_FORCE_IDLE_TIMEOUT=0 \
+  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
+  claude -p "$PROMPT" \
+    --permission-mode "$PERM" \
+    --allowedTools "$TOOLS" \
+    --disallowedTools "WebSearch,WebFetch" \
+    --max-turns "$MAX_TURNS" \
+    --output-format "$FORMAT"

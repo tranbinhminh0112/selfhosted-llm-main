@@ -1,0 +1,9 @@
+model = "deepseek-v41-flash"
+model_provider = "selfhosted"
+
+# NOTE: model_provider / model_providers are IGNORED in project-level
+# .codex/config.toml -- these must live in ~/.codex/config.toml.
+[model_providers.selfhosted]
+name = "DeepSeek-V4.1-Flash (self-hosted via SSM tunnel)"
+base_url = "http://localhost:8000/v1"
+env_key = "SH_API_KEY"

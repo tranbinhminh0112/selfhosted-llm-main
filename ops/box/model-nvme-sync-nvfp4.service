@@ -1,0 +1,23 @@
+[Unit]
+Description=Mirror GLM NVFP4 checkpoint from EBS to ephemeral NVMe
+Documentation=man:rsync(1)
+Requires=dlami-nvme.service
+After=dlami-nvme.service
+# No-op until the EBS copy exists (needs ~205 GB; root volume must be grown
+# first -- see ops/box/nvfp4-test/README.md "Promotion"). Apply
+# exclude-mtp-layer.py to the EBS copy ONCE; the sync then carries the patched
+# config.json / hf_quant_config.json every boot.
+ConditionPathIsDirectory=/home/ubuntu/glm-5-3-flash-nvfp4
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=SYNC_SRC=/home/ubuntu/glm-5-3-flash-nvfp4
+Environment=SYNC_DST=/opt/dlami/nvme/glm-5-3-flash-nvfp4
+ExecStart=/usr/local/bin/sync-model-to-nvme.sh
+# 190 GiB at EBS read speed with 8 rsync workers: ~3 min; allow headroom.
+TimeoutStartSec=3600
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

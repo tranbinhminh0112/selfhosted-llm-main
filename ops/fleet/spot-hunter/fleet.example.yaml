@@ -1,0 +1,85 @@
+# /opt/llmstack/fleet.yaml -- spot-hunter policy. No secrets here: the LiteLLM
+# master key comes from LITELLM_MASTER_KEY (EnvironmentFile=/opt/llmstack/.env).
+
+# Hard cap on the sum of the CURRENT spot price of every pending/running worker.
+# 0 = launch nothing, but keep what runs registered (drain by attrition: interrupted
+# workers are never replaced). Tokyo on-demand is not counted -- it is not fleet.
+budget_usd_per_hour: 40
+
+# Second cap: pending + running workers + unfulfilled spot requests. 0 = same as
+# budget 0. Raise this AND the budget to grow; one launch per tick at most.
+max_workers: 2
+
+# Where the hunter looks. A region is only launched into when fleet-infra.json
+# (terraform output) has a subnet for the AZ and a launch template for the profile;
+# regions listed here without infra are inventoried and shown as "no-infra".
+regions: [ap-northeast-1, ap-northeast-3, ap-northeast-2, ap-southeast-1, us-west-2, us-east-1]
+
+# Tie-break after placement score and capacity_units/price: closer to the Tokyo hub
+# first (client latency is the tunnel + peering RTT). The first entry is also the
+# region whose EC2 endpoint answers get_spot_placement_scores.
+region_priority: [ap-northeast-1, ap-northeast-3, ap-northeast-2, ap-southeast-1, us-west-2, us-east-1]
+
+# Keyed by PROFILE, not by instance type: two profiles may share an instance type
+# (a p5 running GLM and a p5 running DeepSeek) and each registers into its own
+# LiteLLM model group. profile name = the launch template key in fleet-infra.json
+# and the worker's glm-profile tag. capacity_units is the relative throughput used
+# in the price ranking (p5 ~ 4x a g7e on prefill). max_price is a per-hour ceiling
+# for the pool's spot price (NOT a bid; the launch template has no max price, so
+# the request is fulfilled at market). Tokyo g7e on-demand is $25.00/h; 16.6 keeps
+# spot below 2/3 of that. max_parallel_requests is the profile's --max-num-seqs and
+# becomes the LiteLLM deployment's slot count. model_group / fast_group name the
+# LiteLLM groups; template_group (default: model_group) names the deployment in
+# litellm-config.yaml whose litellm_params shape is copied -- a model with no entry
+# of its own borrows another's and has litellm_params.model rewritten to its group.
+#
+# The legacy `types:` map, keyed by instance type, is still accepted and migrated
+# with a warning. It could only ever express one model per instance type.
+profiles:
+  # Keyed by PROFILE, not by instance type: two profiles may share an instance type
+  # and each registers into its own LiteLLM model group. profile name = the launch
+  # template key in fleet-infra.json and the worker's glm-profile tag.
+  # capacity_units is the relative throughput used in the price ranking. max_price
+  # is a per-hour ceiling for the pool's spot price (NOT a bid). max_parallel_requests
+  # is the profile's --max-num-seqs and becomes the deployment's slot count.
+  # model_group / fast_group name the LiteLLM groups; template_group (default:
+  # model_group) names the deployment in litellm-config.yaml whose litellm_params
+  # shape is copied -- a model with no entry of its own borrows another's and has
+  # litellm_params.model rewritten to its group.
+  #
+  # The legacy `types:` map, keyed by instance type, is still accepted and migrated
+  # with a warning. It could only ever express one model per instance type.
+  #
+  # GLM-5.3-Flash was retired 2026-09-16. sm120-nvfp4-tp4 and hopper-fp8-tp8 still
+  # exist under ops/fleet/worker/profiles/ and carry a RETIRED header; re-adding
+  # them here plus their model group in litellm-config.yaml is what revives GLM.
+  hopper-deepseek-v41-tp8:
+    instance_type: p5.48xlarge
+    capacity_units: 4
+    max_price: 55.0
+    max_parallel_requests: 32
+    model_group: deepseek-v41-flash
+    fast_group: null
+    template_group: deepseek-v41-flash
+
+# LiteLLM management API (inside the hub; not the nginx :8000 client path).
+litellm_url: http://127.0.0.1:4000
+# Source of the Tokyo deployments: worker deployments copy their litellm_params
+# (provider prefix, pricing, rpm, fast-lane extra_body) and model_info verbatim.
+litellm_config: /opt/llmstack/litellm-config.yaml
+
+# Worker running with glm-state booting (or untagged) for longer than this is
+# stopped and tagged glm-state=failed:boot-timeout. A healthy boot is ~15-20 min
+# (weights from S3 + engine init); 30 leaves headroom for a cross-region pull.
+boot_timeout_min: 30
+
+# Persistent spot request whose instance has been stopped (interruption or hygiene)
+# for longer than this: cancel the request + terminate the instance. Until then the
+# request may bring the same instance back (same private IP; re-registered when ready).
+stale_request_hours: 6
+
+# Loop period for the service (--interval overrides). 5 min: a boot is 15-20 min.
+interval_seconds: 300
+
+# workers.json (prometheus file_sd) and hunter.prom land here.
+targets_dir: /opt/llmstack/prometheus-targets

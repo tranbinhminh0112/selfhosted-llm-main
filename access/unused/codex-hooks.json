@@ -1,0 +1,12 @@
+{
+  "SessionStart": [
+    {
+      "matcher": "startup|resume|clear",
+      "handler": {
+        "type": "command",
+        "command": "$HOME/bin/ensure-llm-tunnel.sh",
+        "timeout": 20
+      }
+    }
+  ]
+}

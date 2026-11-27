@@ -1,0 +1,94 @@
+[Unit]
+Description=vLLM GLM-5.3-Flash spot worker, profile %i
+Documentation=file:///opt/llmstack/README-worker.md
+# Templated: the instance name is the profile (sm120-nvfp4-tp4, hopper-fp8-tp8)
+# and everything hardware-specific comes from /opt/llmstack/profiles/%i.env.
+# The structure is the Tokyo unit's (ops/box/nvfp4-test/vllm-glm-nvfp4.service);
+# only the sync-from-EBS dependency is gone -- a worker has no EBS copy, the
+# checkpoint comes from S3 via bootstrap.sh on every boot.
+#
+# /opt/dlami/nvme is INSTANCE STORE and comes back blank after a spot stop.
+# Ordering on dlami-nvme.service is what makes a docker --restart policy
+# unnecessary AND unsafe: a restart policy fires at boot before the mount
+# exists, and docker would then create the bind-mount source as an empty
+# directory on the root filesystem.
+Requires=docker.service dlami-nvme.service
+After=docker.service dlami-nvme.service network-online.target
+# dlami-nvme.service can never report failure (its error_exit() calls exit 0),
+# so Requires= alone is not a real guard. Tokyo checks the checkpoint's
+# config.json directly; a template cannot (the path depends on the profile and
+# Condition lines take no variables). bootstrap.sh writes this marker on tmpfs
+# only after it has verified that /opt/dlami/nvme is a mountpoint and that
+# config.json + model.safetensors.index.json + the download-complete marker are
+# all present. tmpfs is gone on reboot, so a blank NVMe can never be served:
+# the unit is enabled, systemd tries it at boot, the condition fails quietly,
+# and bootstrap starts it explicitly once the weights are back.
+ConditionPathExists=/run/llm/checkpoint-%i.ready
+# Burst raised from 5. A genuine start takes ~5 min, so 5 attempts let a
+# crash-loop chew 25 minutes and then STOP PERMANENTLY -- on 2026-09-10 that
+# turned a missing dependency into an outage that needed a manual reset-failed.
+# With the wait-for-mooncake-master ExecStartPre, dependency failures now abort
+# in seconds, so a larger burst buys real retries instead of repeated reloads.
+StartLimitIntervalSec=3600
+StartLimitBurst=10
+
+[Service]
+Type=exec
+# Full-line comments only in this file: EnvironmentFile has no trailing comments.
+EnvironmentFile=/opt/llmstack/profiles/%i.env
+# Foreground (no -d): systemd must observe the container exiting, otherwise
+# Restart= never fires.
+ExecStartPre=-/usr/bin/docker rm -f vllm_engine
+# `docker stop` returns before the driver has finished reclaiming CUDA memory,
+# so a restart can launch the new engine while the old one still holds ~90 GiB
+# per GPU. Observed 2026-09-09 05:03: 'memory mapping failed with OOM ...
+# free: 5701632' -- 5.7 MB free on a 97 GiB card. That start survived only
+# because the allocator retried. This blocks until the GPUs are actually idle
+# (or 180s elapse, after which it proceeds rather than refusing to start).
+ExecStartPre=/usr/local/bin/wait-for-vram.sh
+# mooncake_master is a SEPARATE container, not part of this one. If it is not
+# answering on 172.17.0.1:50051 the connector retries 20x and the engine dies --
+# after a 5 minute weight load. This fails fast instead, so a retry costs one
+# RestartSec rather than a full load, and it starts the master if it is merely
+# stopped (the 2026-09-10 stop/start failure).
+ExecStartPre=/usr/local/bin/wait-for-mooncake-master.sh
+# Expansion rules (systemd.service "Command lines"): an unquoted $VAR is split
+# into words at whitespace, honouring quotes inside the value and removing
+# them, so the JSON arguments in VLLM_ARGS arrive intact as single argv
+# entries; ${VAR} is never split and is used where exactly one word is meant.
+# Proved on systemd 257 with printf '<%s>' (README, "ExecStart expansion").
+# ${SERVED_MODEL_NAME} is braced on purpose: it must arrive as exactly ONE
+# argv entry and never be word-split. Every profile MUST set it -- an unset
+# value expands to nothing and vLLM then reads the next flag as the model name.
+# Port bindings are Tokyo's: 127.0.0.1 for local checks, 172.17.0.1 (docker
+# bridge gateway) for the worker nginx that fronts it on the private IP.
+ExecStart=/usr/bin/docker run --rm --name vllm_engine \
+    --gpus all --init \
+    --ipc host --shm-size 64g --ulimit memlock=-1:-1 --cap-add IPC_LOCK \
+    -p 127.0.0.1:8001:8000 -p 172.17.0.1:8001:8000 \
+    -v /opt/dlami/nvme/${CHECKPOINT}:${MODEL_DIR_CONTAINER}:ro \
+    -v /opt/dlami/nvme/engine-cache:/cache \
+    -v /opt/llmstack/mooncake.json:/mooncake.json:ro \
+    $PATCH_MOUNTS \
+    -e MOONCAKE_CONFIG_PATH=/mooncake.json \
+    -e VLLM_SERVER_DEV_MODE=1 \
+    --log-opt max-size=50m --log-opt max-file=3 \
+    -e HF_HOME=/cache/huggingface -e VLLM_ENGINE_READY_TIMEOUT_S=3600 \
+    -e VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=120 \
+    $VLLM_EXTRA_ENV \
+    ${LOCAL_IMAGE} \
+      ${MODEL_DIR_CONTAINER} --served-model-name ${SERVED_MODEL_NAME} \
+      --host 0.0.0.0 --port 8000 --trust-remote-code \
+      $VLLM_ARGS
+ExecStop=/usr/bin/docker stop -t 60 vllm_engine
+# Restart=always, NOT on-failure: vLLM's watchdog sets uvicorn should_exit on
+# engine death and PID 1 exits **0**, so on-failure would never fire on the one
+# case that matters (verified in the 06:24 crash log).
+Restart=always
+RestartSec=30
+# weights + CUDA graph capture measured at ~9 min on g7e; allow headroom.
+TimeoutStartSec=1800
+TimeoutStopSec=120
+
+[Install]
+WantedBy=multi-user.target

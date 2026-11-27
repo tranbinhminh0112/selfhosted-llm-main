@@ -1,0 +1,23 @@
+[Unit]
+Description=GLM spot interruption watcher (IMDS -> /run/llm/drain)
+Documentation=file:///opt/llmstack/README-worker.md
+# IMDS is link-local; it needs the network stack up but nothing else. Not tied
+# to the vLLM unit: the drain flag must be written even while vLLM restarts.
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/spot-watcher.sh
+# The watcher's only job is to be running when the 2-minute notice arrives.
+Restart=always
+RestartSec=5
+# /run/llm is tmpfs, shared with the nginx container as /drain (ro).
+RuntimeDirectory=glm
+RuntimeDirectoryPreserve=yes
+# Nothing it writes is request content; plain journal output.
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

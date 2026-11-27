@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+#
+# sessions -- who is using the GLM box right now, and how loaded it is.
+#
+# Reads Prometheus through the admin tunnel. Start that first:
+#   ops/admin-tunnel
+#
+#   sessions            one-shot snapshot
+#   sessions -w [secs]  refresh every N seconds (default 10)
+#
+# METRICS ONLY. Everything here is counts, latencies and cost -- never prompt or
+# completion content. That is the standing policy (OBSERVABILITY-POLICY.md) and
+# these metrics could not carry content even if it were wanted: LiteLLM redacts
+# before any callback fires.
+#
+# The identity you see is `api_key_alias` -- the per-person LiteLLM key. It is
+# NOT the same attribution as the tunnel: CloudTrail names the certificate that
+# opened the SSM session, LiteLLM names the key that made the request. You need
+# both to answer "who used how much", and only the second is visible here.
+set -uo pipefail
+
+PROM="${GLM_PROM:-http://localhost:19433}"
+SEQ_CAP="${GLM_SEQ_CAP:-12}"     # --max-num-seqs on the engine; the shared budget
+WATCH=0; INTERVAL=10
+case "${1:-}" in -w|--watch) WATCH=1; INTERVAL="${2:-10}" ;; esac
+
+q() { # PromQL -> single scalar, or empty
+  curl -s -m 8 --data-urlencode "query=$1" "$PROM/api/v1/query" 2>/dev/null | python3 -c "
+import sys,json
+try: d=json.load(sys.stdin)['data']['result']
+except Exception: sys.exit()
+print(d[0]['value'][1] if d else '')
+" 2>/dev/null
+}
+
+table() { # PromQL -> 'label value' rows, sorted desc by value
+  curl -s -m 8 --data-urlencode "query=$1" "$PROM/api/v1/query" 2>/dev/null | python3 -c "
+import sys,json
+key='$2'
+try: d=json.load(sys.stdin)['data']['result']
+except Exception: sys.exit()
+rows=[(r['metric'].get(key,'?'), float(r['value'][1])) for r in d]
+for k,v in sorted(rows,key=lambda x:-x[1]): print(f'{k}\t{v}')
+" 2>/dev/null
+}
+
+render() {
+  if ! curl -s -m 5 -o /dev/null "$PROM/-/healthy"; then
+    echo "prometheus unreachable at $PROM -- start the tunnel:  ops/admin-tunnel" >&2
+    return 1
+  fi
+
+  local run wait kv pfh pfq acc draft ttft queue
+  run=$(q 'sum(vllm:num_requests_running)')
+  wait=$(q 'sum(vllm:num_requests_waiting)')
+  kv=$(q 'max(vllm:kv_cache_usage_perc)')
+  pfh=$(q 'sum(rate(vllm:prefix_cache_hits_total[10m]))')
+  pfq=$(q 'sum(rate(vllm:prefix_cache_queries_total[10m]))')
+  acc=$(q 'sum(rate(vllm:spec_decode_num_accepted_tokens_total[10m]))')
+  draft=$(q 'sum(rate(vllm:spec_decode_num_draft_tokens_total[10m]))')
+  ttft=$(q 'histogram_quantile(0.95, sum by (le) (rate(litellm_llm_api_time_to_first_token_metric_bucket[10m])))')
+  queue=$(q 'sum(rate(litellm_request_queue_time_seconds_sum[10m]))/sum(rate(litellm_request_queue_time_seconds_count[10m]))')
+
+  echo "=== load ==================================================="
+  python3 - "$run" "$wait" "$SEQ_CAP" "$kv" "$pfh" "$pfq" "$acc" "$draft" "$ttft" "$queue" <<'PY'
+import sys
+def f(x, d=None):
+    try: return float(x)
+    except Exception: return d
+run,wait,cap,kv,pfh,pfq,acc,draft,ttft,queue = sys.argv[1:11]
+run=f(run,0) or 0; wait=f(wait,0) or 0; cap=int(cap); kv=f(kv)
+bar=int(round(run/cap*30)) if cap else 0
+print(f"  running {int(run):>2}/{cap}  [{'#'*bar}{'.'*(30-bar)}]   waiting {int(wait)}")
+# Queueing is the number that actually hurts: the cap is shared by the whole team.
+if wait > 0:   print(f"  QUEUED: {int(wait)} request(s) waiting -- the {cap}-sequence budget is saturated")
+elif run >= cap: print(f"  AT CAP: {int(run)}/{cap} in flight; the next request queues")
+if kv is not None: print(f"  kv cache used     {kv*100:6.1f}%")
+h,qq=f(pfh),f(pfq)
+if h is not None and qq: print(f"  prefix cache hit  {h/qq*100:6.1f}%   (warmth is the single biggest latency lever)")
+a,d=f(acc),f(draft)
+if a is not None and d: print(f"  MTP acceptance    {a/d*100:6.1f}%   of draft tokens accepted")
+t=f(ttft);  print(f"  TTFT p95          {t:6.1f}s" if t is not None else "  TTFT p95             n/a")
+qt=f(queue);print(f"  mean queue time   {qt:6.1f}s" if qt is not None else "  mean queue time      n/a")
+PY
+
+  echo
+  echo "=== who is active =========================================="
+  # litellm_in_flight_requests is a GLOBAL gauge -- it carries no api_key_alias
+  # label, so in-flight cannot be attributed to a person. Report it as a total
+  # and attribute activity with a short-window increase instead, which is an
+  # approximation rather than a live count. Do not "fix" this by grouping the
+  # gauge by api_key_alias: that yields a single row labelled "?" and looks like
+  # per-person data while being nothing of the sort.
+  local nf; nf=$(q 'sum(litellm_in_flight_requests)')
+  printf "  in flight (all users): %s\n\n" "${nf:-n/a}"
+  printf "  %-18s %9s %9s\n" PERSON "last 5m" "last 1h"
+  python3 - "$PROM" <<'PY2'
+import sys, json, urllib.parse, urllib.request
+prom=sys.argv[1]
+def series(expr):
+    u=f"{prom}/api/v1/query?"+urllib.parse.urlencode({'query':expr})
+    try: d=json.load(urllib.request.urlopen(u, timeout=8))['data']['result']
+    except Exception: return {}
+    return {r['metric'].get('api_key_alias','?'): float(r['value'][1]) for r in d}
+m5=series('sum by (api_key_alias) (increase(litellm_requests_metric_total[5m]))')
+h1=series('sum by (api_key_alias) (increase(litellm_requests_metric_total[1h]))')
+keys={k for k,v in list(m5.items())+list(h1.items()) if v>=0.5}
+if not keys: print("  (nobody in the last hour)"); raise SystemExit
+for k in sorted(keys, key=lambda k:-(m5.get(k,0), )[0]):
+    print(f"  {k:<18} {m5.get(k,0):9.0f} {h1.get(k,0):9.0f}")
+PY2
+
+  echo
+  echo "=== cumulative per person =================================="
+  printf "  %-18s %8s %12s %10s\n" PERSON REQS TOKENS "COST(USD)"
+  python3 - "$PROM" <<'PY'
+import sys, json, urllib.parse, urllib.request
+prom=sys.argv[1]
+def series(expr, key):
+    u=f"{prom}/api/v1/query?"+urllib.parse.urlencode({'query':expr})
+    try:
+        d=json.load(urllib.request.urlopen(u, timeout=8))['data']['result']
+    except Exception: return {}
+    return {r['metric'].get(key,'?'): float(r['value'][1]) for r in d}
+r=series('sum by (api_key_alias) (litellm_requests_metric_total)','api_key_alias')
+t=series('sum by (api_key_alias) (litellm_total_tokens_metric_total)','api_key_alias')
+c=series('sum by (api_key_alias) (litellm_spend_metric_total)','api_key_alias')
+if not r: print("  (no data)"); raise SystemExit
+for k in sorted(r, key=lambda k: -c.get(k,0)):
+    print(f"  {k:<18} {r.get(k,0):8.0f} {t.get(k,0):12,.0f} {c.get(k,0):10.4f}")
+print(f"  {'-'*18} {'-'*8} {'-'*12} {'-'*10}")
+print(f"  {'TOTAL':<18} {sum(r.values()):8.0f} {sum(t.values()):12,.0f} {sum(c.values()):10.4f}")
+PY
+
+  echo
+  echo "=== by client ==============================================="
+  table 'sum by (user_agent) (litellm_requests_metric_total)' user_agent \
+    | awk -F'\t' '{n=$1; sub(/\/.*/,"",n); printf "  %-22s %5.0f req\n", n, $2}' \
+    | awk '{a[$1]+=$2} END{for(k in a) printf "  %-22s %5.0f req\n", k, a[k]}' | sort -k2 -rn
+}
+
+if [ "$WATCH" -eq 1 ]; then
+  while true; do
+    clear; date '+%Y-%m-%d %H:%M:%S'; echo
+    render || exit 1
+    sleep "$INTERVAL"
+  done
+else
+  render
+fi

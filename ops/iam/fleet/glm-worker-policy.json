@@ -1,0 +1,59 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ArtifactsRead",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:GetObjectVersion",
+        "s3:ListBucket",
+        "s3:GetBucketLocation"
+      ],
+      "Resource": [
+        "arn:aws:s3:::vd-glm-artifacts",
+        "arn:aws:s3:::vd-glm-artifacts/*"
+      ]
+    },
+    {
+      "Sid": "EcrToken",
+      "Effect": "Allow",
+      "Action": "ecr:GetAuthorizationToken",
+      "Resource": "*"
+    },
+    {
+      "Sid": "EcrPull",
+      "Effect": "Allow",
+      "Action": [
+        "ecr:BatchGetImage",
+        "ecr:GetDownloadUrlForLayer",
+        "ecr:BatchCheckLayerAvailability"
+      ],
+      "Resource": [
+        "arn:aws:ecr:*:732453274469:repository/glm53-sm120",
+        "arn:aws:ecr:*:732453274469:repository/glm53-hopper",
+        "arn:aws:ecr:*:732453274469:repository/deepseek-v41"
+      ]
+    },
+    {
+      "Sid": "TagSelf",
+      "Effect": "Allow",
+      "Action": "ec2:CreateTags",
+      "Resource": "arn:aws:ec2:*:732453274469:instance/*",
+      "Condition": {
+        "StringEquals": {
+          "ec2:ResourceTag/glm-role": "worker"
+        }
+      }
+    },
+    {
+      "Sid": "DescribeSelf",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:DescribeInstances",
+        "ec2:DescribeTags"
+      ],
+      "Resource": "*"
+    }
+  ]
+}
